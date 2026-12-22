@@ -68,6 +68,14 @@ Compound filters (`and`, `or`, `not`) are supported, nested to any depth. `and` 
 
 `getOne`, `update` and `delete` of a missing id reject with an error named `NotFound` (`isNotFound` of `@zodal/store` 0.3); `updateMany` / `deleteMany` skip missing ids. A row that row-level security hides is a missing one: PostgREST does not tell them apart. An id of the wrong form for its column (not a uuid, say) is a `Supabase error`.
 
+### Content that cannot be read or deleted
+
+For `createSupabaseStorageBlobProvider`, only Storage's "Object not found" means that nothing is stored for a field, and `getOne` then leaves the field out. Any other failure (a missing bucket, a 5xx, a lost connection) rejects, so nothing that writes only what is absent can replace content it could not read. `getOne` reads every content field: one that cannot be read rejects the call, for the other fields too. Its `getList` answers only whether an id is held (`{ field: idField, operator: 'eq' }`); any other filter is an error. An object that a row-level security policy hides reads as one that is not there: Storage does not tell them apart.
+
+`delete` rejects when Storage refuses it, or leaves the object in place: Storage calls a delete that no policy allows a success, so what it did not report as removed is read, as `getOne` would. An object that a policy also hides from reading cannot be told from one that was never there: allow `select` on what a user may delete. `createSupabaseBifurcatedProvider` then keeps the item, so the call can be repeated; `deleteMany` deletes the others before it rejects. Behind `createBifurcatedProvider` of `@zodal/store` up to 0.2, `delete` and `update` pass over a failure of the content provider: the item goes, or is updated, and the content stays as it was. From 0.3 on they reject.
+
+A reference to content (the `ContentRef` that items of a bifurcated provider hold) is never stored as content: `update` leaves the field as it is when the reference is the item's own, and rejects any other; `create` rejects every one.
+
 ## Use from a menu
 
 Each provider is also exported as a descriptor (`@zodal/store` ≥ 0.2.2): name, runtime, options as a Zod schema and capabilities, so an app, a playground or an agent can list it and create it by name.

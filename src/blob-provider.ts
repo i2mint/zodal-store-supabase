@@ -28,6 +28,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
+import { contentToWrite, forEachId, isMissingObject, objectPath, removeObjects } from './storage-errors.js';
 
 export interface SupabaseStorageBlobOptions {
   /** Supabase client instance. */
@@ -51,8 +52,10 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
   const contentSet = new Set(contentFields);
 
   function blobPath(id: string, field: string): string {
-    return `${prefix}${id}/${field}`;
+    return objectPath(prefix, id, field);
   }
+
+  const contentOf = (data: object) => Object.fromEntries(Object.entries(data).filter(([key]) => contentSet.has(key)));
 
   async function putBlob(id: string, field: string, content: unknown): Promise<void> {
     let body: Blob | string;
@@ -80,54 +83,64 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     if (error) throw new Error(`Storage upload failed for ${field}: ${error.message}`);
   }
 
-  async function getBlob(id: string, field: string): Promise<Blob> {
+  /** The stored content of a field; `undefined` when there is none. */
+  async function getBlob(id: string, field: string): Promise<Blob | undefined> {
     const { data, error } = await client.storage
       .from(bucket)
       .download(blobPath(id, field));
 
-    if (error) throw new Error(`Storage download failed for ${field}: ${error.message}`);
-    return data;
+    if (!error) return data;
+    if (await isMissingObject(error)) return undefined;
+    throw new Error(`Storage download failed for ${field}: ${error.message}`, { cause: error });
   }
 
-  async function deleteBlobs(id: string): Promise<void> {
-    const paths = contentFields.map(f => blobPath(id, f));
-    await client.storage.from(bucket).remove(paths);
+  /**
+   * Item `id`'s stored fields. Only "no such object" leaves a field out. Any other failure is thrown:
+   * read as "no content", it would let a caller that writes only what is absent replace the content.
+   */
+  async function readItem(id: string): Promise<Record<string, any>> {
+    const result: Record<string, any> = { [idField]: id };
+    for (const field of contentFields) {
+      const blob = await getBlob(id, field);
+      if (blob !== undefined) result[field] = blob;
+    }
+    return result;
+  }
+
+  /**
+   * The id a list call asks about, or `undefined` for a call without a filter. The bifurcated provider of
+   * `@zodal/store` 0.2 asks "do you hold this id?" when `getOne` fails, and takes a total of 0 for "no
+   * content", which `ifAbsent` then replaces. So a filter that cannot be answered here (another `idField`
+   * than this provider's, for one) is an error, never a 0.
+   */
+  function askedId(params?: GetListParams): string | undefined {
+    const filter = params?.filter as { field?: unknown; operator?: unknown; value?: unknown } | undefined;
+    if (filter == null) return undefined;
+    if (filter.field === idField && filter.operator === 'eq' && filter.value != null) return String(filter.value);
+    throw new Error(`createSupabaseStorageBlobProvider.getList answers no filter but { field: '${idField}', operator: 'eq' }: it holds content only`);
   }
 
   return {
-    async getList(): Promise<GetListResult<T>> {
-      // Content-only provider — metadata provider handles listing
-      return { data: [], total: 0 };
+    async getList(params?: GetListParams): Promise<GetListResult<T>> {
+      // Content-only provider: the metadata provider handles listing. This one says only whether it holds an id.
+      const id = askedId(params);
+      if (id === undefined) return { data: [], total: 0 };
+      const isHeld = Object.keys(await readItem(id)).some((key) => contentSet.has(key));
+      return isHeld ? { data: [{ [idField]: id } as T], total: 1 } : { data: [], total: 0 };
     },
 
     async getOne(id: string): Promise<T> {
-      const result: Record<string, any> = { [idField]: id };
-      for (const field of contentFields) {
-        try {
-          result[field] = await getBlob(id, field);
-        } catch {
-          // Field may not have been stored yet
-        }
-      }
-      return result as T;
+      return (await readItem(id)) as T;
     },
 
     async create(data: Partial<T>): Promise<T> {
       const id = String((data as any)[idField]);
-      for (const [key, value] of Object.entries(data as Record<string, any>)) {
-        if (contentSet.has(key) && value !== undefined) {
-          await putBlob(id, key, value);
-        }
-      }
+      for (const [field, value] of contentToWrite(contentOf(data))) await putBlob(id, field, value);
       return { [idField]: id } as T;
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      for (const [key, value] of Object.entries(data as Record<string, any>)) {
-        if (contentSet.has(key) && value !== undefined) {
-          await putBlob(id, key, value);
-        }
-      }
+      for (const [field, value] of contentToWrite(contentOf(data), id)) await putBlob(id, field, value);
       return { [idField]: id } as T;
     },
 
@@ -136,11 +149,12 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     },
 
     async delete(id: string): Promise<void> {
-      await deleteBlobs(id);
+      await removeObjects(client, bucket, contentFields.map((field) => blobPath(id, field)));
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await Promise.all(ids.map(id => this.delete(id)));
+      const { failure } = await forEachId(ids, (id) => this.delete(id));
+      if (failure) throw failure.error;
     },
 
     getCapabilities(): ProviderCapabilities {
