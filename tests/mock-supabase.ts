@@ -287,7 +287,8 @@ export function createMockSupabaseClient(
           break;
         }
         case 'update':
-          result = rows.filter(matches);
+          // PostgREST: an update that sets no column matches no row (JSON leaves out what is undefined).
+          result = Object.values(payload).some((v) => v !== undefined) ? rows.filter(matches) : [];
           for (const r of result) Object.assign(r, clone(payload));
           break;
         case 'delete':
@@ -319,7 +320,7 @@ export function createMockSupabaseClient(
         if (data.length === 0 && single === 'maybe') return { data: null, error: null, count: counted };
         return {
           data: null,
-          error: { code: 'PGRST116', message: `JSON object requested, multiple (or no) rows returned (${data.length})` },
+          error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: `The result contains ${data.length} rows` },
         };
       }
       return { data, error: null, count: counted };
