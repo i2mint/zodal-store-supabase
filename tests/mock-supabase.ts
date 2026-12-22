@@ -386,8 +386,12 @@ export function createMockSupabaseClient(
             : { data: null, error: { message: 'Object not found' } };
         },
         async remove(paths: string[]) {
-          for (const p of paths) objects.delete(key(p));
-          return { data: [], error: null };
+          const removed = paths.filter((p) => objects.delete(key(p)));
+          return { data: removed.map((name) => ({ name })), error: null };
+        },
+        async list(folder: string) {
+          const names = [...objects.keys()].filter((k) => k.startsWith(key(`${folder}/`))).map((k) => k.slice(key(`${folder}/`).length));
+          return { data: names.map((name) => ({ name })), error: null };
         },
         getPublicUrl(path: string) {
           return { data: { publicUrl: `https://mock.supabase.local/storage/v1/object/public/${key(path)}` } };

@@ -28,7 +28,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
-import { isMissingObject, removeObjects } from './storage-errors.js';
+import { contentToWrite, forEachId, isMissingObject, objectPath, removeObjects } from './storage-errors.js';
 
 export interface SupabaseStorageBlobOptions {
   /** Supabase client instance. */
@@ -52,7 +52,12 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
   const contentSet = new Set(contentFields);
 
   function blobPath(id: string, field: string): string {
-    return `${prefix}${id}/${field}`;
+    return objectPath(prefix, id, field);
+  }
+
+  async function writeContent(id: string, data: Record<string, unknown>): Promise<void> {
+    const fields = Object.fromEntries(Object.entries(data).filter(([key]) => contentSet.has(key)));
+    for (const [field, value] of contentToWrite(id, fields)) await putBlob(id, field, value);
   }
 
   async function putBlob(id: string, field: string, content: unknown): Promise<void> {
@@ -133,20 +138,12 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
 
     async create(data: Partial<T>): Promise<T> {
       const id = String((data as any)[idField]);
-      for (const [key, value] of Object.entries(data as Record<string, any>)) {
-        if (contentSet.has(key) && value !== undefined) {
-          await putBlob(id, key, value);
-        }
-      }
+      await writeContent(id, data as Record<string, unknown>);
       return { [idField]: id } as T;
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      for (const [key, value] of Object.entries(data as Record<string, any>)) {
-        if (contentSet.has(key) && value !== undefined) {
-          await putBlob(id, key, value);
-        }
-      }
+      await writeContent(id, data as Record<string, unknown>);
       return { [idField]: id } as T;
     },
 
@@ -155,11 +152,12 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     },
 
     async delete(id: string): Promise<void> {
-      await removeObjects(client, bucket, contentFields.map((field) => blobPath(id, field)));
+      await removeObjects(client, bucket, blobPath(id, '').replace(/\/$/, ''), contentFields);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await Promise.all(ids.map(id => this.delete(id)));
+      const { failure } = await forEachId(ids, (id) => this.delete(id));
+      if (failure) throw failure.error;
     },
 
     getCapabilities(): ProviderCapabilities {

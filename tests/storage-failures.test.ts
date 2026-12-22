@@ -14,21 +14,27 @@ const NO_BUCKET: Answer = { status: 400, body: { statusCode: '404', error: 'Buck
 /** The real Storage client over a small Storage server: `fails` says what a request gets instead of its answer. */
 function storage() {
   const objects = new Map<string, unknown>();
-  const state = { fails: (_method: string, _path: string): Answer | Error | undefined => undefined };
+  const state = { fails: (_method: string, _path: string): Answer | Error | undefined => undefined, isKept: (_path: string) => false };
   const fetch = (async (url: string, init: { method: string; body?: any }) => {
     const path = new URL(url).pathname.replace('/storage/v1/object/', '');
     const failure = state.fails(init.method, path);
     if (failure instanceof Error) throw failure;
     const reply = (a: Answer) => new Response(a.text ?? JSON.stringify(a.body), { status: a.status });
     if (failure) return reply(failure);
+    if (path === 'list/b') {
+      const folder = `b/${JSON.parse(init.body).prefix}/`;
+      const names = [...objects.keys()].filter((key) => key.startsWith(folder)).map((key) => ({ name: key.slice(folder.length) }));
+      return new Response(JSON.stringify(names));
+    }
     if (init.method === 'POST') {
       objects.set(path, init.body);
       return reply({ status: 200, body: { Key: path, Id: '1' } });
     }
     if (init.method === 'DELETE') {
       const { prefixes } = JSON.parse(init.body);
-      for (const p of prefixes) objects.delete(`${path}/${p}`);
-      return reply({ status: 200, body: [] });
+      // As Storage does: what no policy allows to delete is left, and only missing from the answer.
+      const removed = prefixes.filter((p: string) => !state.isKept(p) && objects.delete(`${path}/${p}`));
+      return reply({ status: 200, body: removed.map((name: string) => ({ name })) });
     }
     return objects.has(path) ? new Response(objects.get(path) as string) : reply(NO_OBJECT);
   }) as unknown as typeof globalThis.fetch;
@@ -105,6 +111,53 @@ describe('an object that cannot be read or deleted is not a missing one', () => 
     state.fails = () => undefined;
     await provider.delete('1');
     expect([objects.size, mock.rows('t')]).toEqual([0, []]);
+  });
+
+  it('a delete that no policy allows rejects, though Storage calls it a success', async () => {
+    const { client, objects, state } = storage();
+    const provider = blobs(client);
+    await provider.create({ id: '1', body: 'text', thumb: 'small' });
+    state.isKept = (path) => path === '1/body';
+    await expect(provider.delete('1')).rejects.toThrow('Storage delete failed for 1/body: still there');
+    expect([...objects.keys()]).toEqual(['b/1/body']);
+    state.fails = (_method, path) => (path === 'list/b' ? failures[1]![1] : undefined);
+    await expect(provider.delete('1')).rejects.toThrow(/not confirmed/);
+  });
+
+  it('deleteMany deletes the items it can with their content, and keeps the others, before it rejects', async () => {
+    const { client, objects, state } = storage();
+    const mock = createMockSupabaseClient();
+    const provider = createSupabaseBifurcatedProvider<Doc>({ client: { from: mock.from, storage: client.storage } as any, table: 't', storageBucket: 'b', contentFields: ['body'] });
+    for (const id of ['1', '2', '3']) await provider.create({ id, body: `text ${id}` });
+    state.isKept = (path) => path === '1/body';
+    await expect(provider.deleteMany(['1', '2', '3'])).rejects.toThrow(/Storage delete failed for 1\/body/);
+    expect(mock.rows('t').map((row: any) => row.id)).toEqual(['1']);
+    expect([...objects.keys()]).toEqual(['b/1/body']);
+  });
+
+  it('a prefix with slashes too many: delete finds what was uploaded', async () => {
+    const { client, objects } = storage();
+    const provider = createSupabaseStorageBlobProvider<Doc>({ client, bucket: 'b', prefix: '/docs//', contentFields: ['body'] });
+    await provider.create({ id: '1', body: 'text' });
+    expect([...objects.keys()]).toEqual(['b/docs/1/body']);
+    expect(await text((await provider.getOne('1')).body)).toBe('text');
+    await provider.delete('1');
+    expect(objects.size).toBe(0);
+  });
+
+  it('a reference to content is not stored as content', async () => {
+    const { client } = storage();
+    const ref = (itemId: string) => ({ _tag: 'ContentRef', field: 'body', itemId });
+    const mock = createMockSupabaseClient();
+    const both = createSupabaseBifurcatedProvider<Doc>({ client: { from: mock.from, storage: client.storage } as any, table: 't', storageBucket: 'b', contentFields: ['body'] });
+    const provider = blobs(client);
+    await both.create({ id: '1', name: 'a', body: 'precious' });
+    expect((await both.update('1', { ...(await both.getOne('1')), name: 'b' })).name).toBe('b');
+    await provider.update('1', { body: ref('1') });
+    for (const write of [provider.update('1', { body: ref('2') }), provider.create({ id: '1', body: ref('2') }), both.setContent!('1', 'body', ref('1'))]) {
+      await expect(write).rejects.toThrow(/not content/);
+    }
+    expect(await text(await both.getContent!('1', 'body'))).toBe('precious');
   });
 
   it('reads the answer that older clients leave in the error', async () => {

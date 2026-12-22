@@ -13,7 +13,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
 import { createSupabaseProvider } from './provider.js';
-import { removeObjects } from './storage-errors.js';
+import { assertContent, contentToWrite, forEachId, objectPath, removeObjects } from './storage-errors.js';
 
 /** Content reference — matches @zodal/core ContentRef (available in >= 0.2.0). */
 export interface ContentRef {
@@ -88,7 +88,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
   // --- Storage helpers ---
 
   function storagePath(id: string, field: string): string {
-    return `${storagePrefix}${id}/${field}`;
+    return objectPath(storagePrefix, id, field);
   }
 
   function toContentRef(id: string, field: string, meta?: Record<string, any>): ContentRef {
@@ -150,7 +150,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
   }
 
   async function deleteContent(id: string): Promise<void> {
-    await removeObjects(client, storageBucket, contentFields.map((field) => storagePath(id, field)));
+    await removeObjects(client, storageBucket, storagePath(id, '').replace(/\/$/, ''), contentFields);
   }
 
   async function exists(id: string): Promise<boolean> {
@@ -214,7 +214,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
       // Upload content first (to get size/mime for metadata)
       const refMeta: Record<string, any> = {};
-      for (const [field, value] of Object.entries(content)) {
+      for (const [field, value] of contentToWrite(id, content)) {
         const info = await uploadContent(id, field, value);
         if (info.mime) refMeta[`${field}_mime`] = info.mime;
         if (info.size) refMeta[`${field}_size`] = info.size;
@@ -232,7 +232,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
       // Upload new content
       const refMeta: Record<string, any> = {};
-      for (const [field, value] of Object.entries(content)) {
+      for (const [field, value] of contentToWrite(id, content)) {
         const info = await uploadContent(id, field, value);
         if (info.mime) refMeta[`${field}_mime`] = info.mime;
         if (info.size) refMeta[`${field}_size`] = info.size;
@@ -266,8 +266,10 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       // Ids with no item are skipped (the DataProvider contract): `delete` now rejects
       // on a missing id, so this no longer goes through it.
       if (ids.length === 0) return;
-      await Promise.all(ids.map(id => deleteContent(id)));
-      await metaProvider.deleteMany(ids);
+      // An item whose content could not be deleted is kept; the others go with theirs.
+      const { done, failure } = await forEachId(ids, deleteContent);
+      if (done.length > 0) await metaProvider.deleteMany(done);
+      if (failure) throw failure.error;
     },
 
     getCapabilities(): ProviderCapabilities {
@@ -287,6 +289,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
     async setContent(id: string, field: string, content: unknown): Promise<ContentRef> {
       if (!contentSet.has(field)) throw new Error(`'${field}' is not a content field`);
+      assertContent(field, content);
       await uploadContent(id, field, content);
       return toContentRef(id, field);
     },
