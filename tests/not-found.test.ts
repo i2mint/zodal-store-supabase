@@ -38,7 +38,7 @@ describe('a missing row rejects with NotFound', () => {
     const answer = Promise.resolve({ data: null, error: null, count: null });
     const builder: any = new Proxy({}, { get: (_t, key) => (key === 'then' ? answer.then.bind(answer) : () => builder) });
     const p = createSupabaseProvider<Row>({ client: { from: () => builder } as any, table: 't' });
-    const calls = [() => p.getList({}), () => p.getOne('x'), () => p.create({ name: 'a' }), () => p.update('x', { name: 'a' }), () => p.updateMany(['x'], { name: 'a' }), () => p.delete('x'), () => p.upsert!({ id: 'x', name: 'a' })];
+    const calls = [() => p.getList({}), () => p.getOne('x'), () => p.create({ name: 'a' }), () => p.update('x', { name: 'a' }), () => p.updateMany(['x'], { name: 'a' }), () => p.delete('x'), () => p.deleteMany(['x']), () => p.upsert!({ id: 'x', name: 'a' })];
     for (const call of calls) await expect(call()).rejects.toThrow(/neither rows nor an error/);
   });
 

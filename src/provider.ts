@@ -147,12 +147,15 @@ export function createSupabaseProvider<T extends Record<string, any>>(
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      const { error } = await client
+      // The rows are asked for only to tell a delete from a 404 without a body.
+      const { data, error } = await client
         .from(table)
         .delete()
-        .in(idField, ids);
+        .in(idField, ids)
+        .select(idField);
 
       if (error) throw new Error(`Supabase error: ${error.message}`);
+      answered(data);
     },
 
     async upsert(data: T): Promise<T> {
