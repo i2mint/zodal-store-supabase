@@ -13,6 +13,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
 import { createSupabaseProvider } from './provider.js';
+import { removeObjects } from './storage-errors.js';
 
 /** Content reference — matches @zodal/core ContentRef (available in >= 0.2.0). */
 export interface ContentRef {
@@ -149,8 +150,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
   }
 
   async function deleteContent(id: string): Promise<void> {
-    const paths = contentFields.map(f => storagePath(id, f));
-    await client.storage.from(storageBucket).remove(paths);
+    await removeObjects(client, storageBucket, contentFields.map((field) => storagePath(id, field)));
   }
 
   async function exists(id: string): Promise<boolean> {
