@@ -8,6 +8,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult, ProviderCapabilities } from '@zodal/store';
 import { applyFilter, searchClause } from './filter-translator.js';
+import { matchedNoRow, notFound } from './not-found.js';
 import { tableCapabilities } from './capabilities.js';
 
 export interface SupabaseProviderOptions {
@@ -77,7 +78,7 @@ export function createSupabaseProvider<T extends Record<string, any>>(
         .single();
 
       if (error) {
-        if (error.code === 'PGRST116') throw new Error(`Item not found: ${id}`);
+        if (matchedNoRow(error)) throw notFound(id);
         throw new Error(`Supabase error: ${error.message}`);
       }
 
@@ -104,7 +105,7 @@ export function createSupabaseProvider<T extends Record<string, any>>(
         .single();
 
       if (error) {
-        if (error.code === 'PGRST116') throw new Error(`Item not found: ${id}`);
+        if (matchedNoRow(error)) throw notFound(id);
         throw new Error(`Supabase error: ${error.message}`);
       }
 
@@ -132,7 +133,7 @@ export function createSupabaseProvider<T extends Record<string, any>>(
         .select(idField);
 
       if (error) throw new Error(`Supabase error: ${error.message}`);
-      if (!data || data.length === 0) throw new Error(`Item not found: ${id}`);
+      if (!data || data.length === 0) throw notFound(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {

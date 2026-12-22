@@ -319,7 +319,7 @@ export function createMockSupabaseClient(
         if (data.length === 0 && single === 'maybe') return { data: null, error: null, count: counted };
         return {
           data: null,
-          error: { code: 'PGRST116', message: `JSON object requested, multiple (or no) rows returned (${data.length})` },
+          error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: `The result contains ${data.length} rows` },
         };
       }
       return { data, error: null, count: counted };
