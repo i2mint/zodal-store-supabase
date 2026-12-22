@@ -150,7 +150,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
   }
 
   async function deleteContent(id: string): Promise<void> {
-    await removeObjects(client, storageBucket, storagePath(id, '').replace(/\/$/, ''), contentFields);
+    await removeObjects(client, storageBucket, contentFields.map((field) => storagePath(id, field)));
   }
 
   async function exists(id: string): Promise<boolean> {
@@ -214,7 +214,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
       // Upload content first (to get size/mime for metadata)
       const refMeta: Record<string, any> = {};
-      for (const [field, value] of contentToWrite(id, content)) {
+      for (const [field, value] of contentToWrite(content)) {
         const info = await uploadContent(id, field, value);
         if (info.mime) refMeta[`${field}_mime`] = info.mime;
         if (info.size) refMeta[`${field}_size`] = info.size;
@@ -232,7 +232,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
       // Upload new content
       const refMeta: Record<string, any> = {};
-      for (const [field, value] of contentToWrite(id, content)) {
+      for (const [field, value] of contentToWrite(content, id)) {
         const info = await uploadContent(id, field, value);
         if (info.mime) refMeta[`${field}_mime`] = info.mime;
         if (info.size) refMeta[`${field}_size`] = info.size;

@@ -21,11 +21,6 @@ function storage() {
     if (failure instanceof Error) throw failure;
     const reply = (a: Answer) => new Response(a.text ?? JSON.stringify(a.body), { status: a.status });
     if (failure) return reply(failure);
-    if (path === 'list/b') {
-      const folder = `b/${JSON.parse(init.body).prefix}/`;
-      const names = [...objects.keys()].filter((key) => key.startsWith(folder)).map((key) => ({ name: key.slice(folder.length) }));
-      return new Response(JSON.stringify(names));
-    }
     if (init.method === 'POST') {
       objects.set(path, init.body);
       return reply({ status: 200, body: { Key: path, Id: '1' } });
@@ -118,10 +113,18 @@ describe('an object that cannot be read or deleted is not a missing one', () => 
     const provider = blobs(client);
     await provider.create({ id: '1', body: 'text', thumb: 'small' });
     state.isKept = (path) => path === '1/body';
-    await expect(provider.delete('1')).rejects.toThrow('Storage delete failed for 1/body: still there');
+    await expect(provider.delete('1')).rejects.toThrow('Storage delete failed for 1/body: it is still there');
     expect([...objects.keys()]).toEqual(['b/1/body']);
-    state.fails = (_method, path) => (path === 'list/b' ? failures[1]![1] : undefined);
+    state.fails = (method) => (method === 'GET' ? failures[2]![1] : undefined);
     await expect(provider.delete('1')).rejects.toThrow(/not confirmed/);
+  });
+
+  it('an item without one of its fields is deleted, whatever else is there', async () => {
+    const { client, objects } = storage();
+    const provider = blobs(client);
+    for (const id of ['abc', 'Abc/thumb', 'A_c', 'Abc']) await provider.create({ id, thumb: 'small', ...(id === 'Abc' ? { thumb: undefined, body: 'text' } : {}) });
+    await provider.delete('Abc');
+    expect([...objects.keys()].sort()).toEqual(['b/A_c/thumb', 'b/Abc/thumb/thumb', 'b/abc/thumb']);
   });
 
   it('deleteMany deletes the items it can with their content, and keeps the others, before it rejects', async () => {
@@ -154,7 +157,8 @@ describe('an object that cannot be read or deleted is not a missing one', () => 
     await both.create({ id: '1', name: 'a', body: 'precious' });
     expect((await both.update('1', { ...(await both.getOne('1')), name: 'b' })).name).toBe('b');
     await provider.update('1', { body: ref('1') });
-    for (const write of [provider.update('1', { body: ref('2') }), provider.create({ id: '1', body: ref('2') }), both.setContent!('1', 'body', ref('1'))]) {
+    await provider.update(1 as never, { body: ref('1') }); // an id that is a number
+    for (const write of [provider.update('1', { body: ref('2') }), provider.create({ id: '1', body: ref('1') }), both.create({ id: '9', body: ref('9') }), both.setContent!('1', 'body', ref('1'))]) {
       await expect(write).rejects.toThrow(/not content/);
     }
     expect(await text(await both.getContent!('1', 'body'))).toBe('precious');

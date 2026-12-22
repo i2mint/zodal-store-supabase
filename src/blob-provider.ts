@@ -55,10 +55,7 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     return objectPath(prefix, id, field);
   }
 
-  async function writeContent(id: string, data: Record<string, unknown>): Promise<void> {
-    const fields = Object.fromEntries(Object.entries(data).filter(([key]) => contentSet.has(key)));
-    for (const [field, value] of contentToWrite(id, fields)) await putBlob(id, field, value);
-  }
+  const contentOf = (data: object) => Object.fromEntries(Object.entries(data).filter(([key]) => contentSet.has(key)));
 
   async function putBlob(id: string, field: string, content: unknown): Promise<void> {
     let body: Blob | string;
@@ -138,12 +135,12 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
 
     async create(data: Partial<T>): Promise<T> {
       const id = String((data as any)[idField]);
-      await writeContent(id, data as Record<string, unknown>);
+      for (const [field, value] of contentToWrite(contentOf(data))) await putBlob(id, field, value);
       return { [idField]: id } as T;
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      await writeContent(id, data as Record<string, unknown>);
+      for (const [field, value] of contentToWrite(contentOf(data), id)) await putBlob(id, field, value);
       return { [idField]: id } as T;
     },
 
@@ -152,7 +149,7 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     },
 
     async delete(id: string): Promise<void> {
-      await removeObjects(client, bucket, blobPath(id, '').replace(/\/$/, ''), contentFields);
+      await removeObjects(client, bucket, contentFields.map((field) => blobPath(id, field)));
     },
 
     async deleteMany(ids: string[]): Promise<void> {

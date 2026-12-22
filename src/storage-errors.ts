@@ -22,9 +22,13 @@ export const objectPath = (prefix: string, id: string, field: string): string =>
 const isContentRef = (value: unknown): value is ContentRef =>
   typeof value === 'object' && value !== null && (value as { _tag?: unknown })._tag === 'ContentRef';
 
-/** The content to write among `fields`: an item's reference to its own content leaves it as it is, any other is refused. */
-export function contentToWrite(id: string, fields: Record<string, unknown>): [field: string, value: unknown][] {
-  const written = Object.entries(fields).filter(([field, value]) => value !== undefined && !(isContentRef(value) && value.itemId === id && value.field === field));
+/**
+ * The content to write among `fields`: a reference to the item's own content leaves it as it is, any other
+ * is refused. `id`: none for a new item, which has no content yet.
+ */
+export function contentToWrite(fields: Record<string, unknown>, id?: string): [field: string, value: unknown][] {
+  const isOwn = (field: string, value: unknown) => id !== undefined && isContentRef(value) && String(value.itemId) === String(id) && value.field === field;
+  const written = Object.entries(fields).filter(([field, value]) => value !== undefined && !isOwn(field, value));
   for (const [field, value] of written) assertContent(field, value);
   return written;
 }
@@ -70,28 +74,22 @@ export async function isMissingObject(error: unknown): Promise<boolean> {
 }
 
 /**
- * Remove the objects of one item's folder; one that is not there is no failure. A refused remove rejects:
- * content left behind without a word would go to a later item with the same id. Storage does not call a
- * remove that a policy forbids an error: it answers with the objects it removed. So the others are
- * looked for, and one that is still there was refused.
+ * Remove objects; one that is not there is no failure. A refused remove rejects: content left behind
+ * without a word would go to a later item with the same id. Storage does not call a remove that no policy
+ * allows an error: it answers with the objects it removed. So the others are read, as `getOne` would.
  */
-export async function removeObjects(client: SupabaseClient, bucket: string, folder: string, names: string[]): Promise<void> {
-  if (names.length === 0) return;
+export async function removeObjects(client: SupabaseClient, bucket: string, paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
   const from = client.storage.from(bucket);
-  const pathOf = (name: string) => `${folder}/${name}`;
-  const failed = (which: string[], why: string, cause?: unknown) =>
-    new Error(`Storage delete failed for ${which.map(pathOf).join(', ')}: ${why}`, cause === undefined ? undefined : { cause });
+  const failed = (path: string, why: string, cause?: unknown) => new Error(`Storage delete failed for ${path}: ${why}`, cause === undefined ? undefined : { cause });
 
-  const { data, error } = await from.remove(names.map(pathOf));
-  if (error) throw failed(names, error.message, error);
+  const { data, error } = await from.remove(paths);
+  if (error) throw failed(paths.join(', '), error.message, error);
   const removed = new Set((data ?? []).map((object) => object.name));
-  const others = names.filter((name) => !removed.has(pathOf(name)));
-  if (others.length === 0) return;
-  const { data: there, error: unread } = await from.list(folder, { limit: LIST_LIMIT });
-  if (unread) throw failed(others, `not confirmed (${unread.message})`, unread);
-  const left = others.filter((name) => there?.some((object) => object.name === name));
-  if (left.length > 0) throw failed(left, 'still there (does a policy allow the delete?)');
+  for (const path of paths) {
+    if (removed.has(path)) continue;
+    const { error: unread } = await from.download(path, {}, { cache: 'no-store' });
+    if (!unread) throw failed(path, 'it is still there (does a policy allow the delete?)');
+    if (!(await isMissingObject(unread))) throw failed(path, `not confirmed (${unread.message})`, unread);
+  }
 }
-
-/** An item's folder holds its content fields only. */
-const LIST_LIMIT = 1000;
