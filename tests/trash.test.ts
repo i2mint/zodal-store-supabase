@@ -13,23 +13,34 @@ const withTrash = (store as any).withTrash as ((provider: unknown, options: obje
 type Row = { id: string; name: string; plays: number; deletedAt?: string | null };
 const DAY = '2026-01-01T00:00:00.000Z';
 const seed = (): Row[] => Array.from({ length: 7 }, (_, i) => ({ id: `r${i}`, name: `Row ${i}`, plays: i, deletedAt: null }));
-const over = <T extends Record<string, any>>(rows: T[]) =>
-  withTrash!(createSupabaseProvider<T>({ client: createMockSupabaseClient({ items: rows }) as any, table: 'items', searchColumns: ['name'] }), { stamp: () => DAY });
+const over = <T extends Record<string, any>>(rows: T[], onRows: (sent: number) => void = () => {}) => {
+  const provider = createSupabaseProvider<T>({ client: createMockSupabaseClient({ items: rows }) as any, table: 'items', searchColumns: ['name'] });
+  const getList: typeof provider.getList = async (params) => {
+    const answer = await provider.getList(params);
+    onRows(answer.data.length);
+    return answer;
+  };
+  return withTrash!({ ...provider, getList }, { stamp: () => DAY });
+};
 const ids = (rows: Row[]) => rows.map((r) => r.id);
 
 describe.skipIf(!withTrash)('withTrash over a server-side provider', () => {
   it('pages, totals, filters and searches leave the Trash out, on the server', async () => {
-    const p = over(seed());
+    const sent: number[] = [];
+    const p = over(seed(), (n) => sent.push(n));
     expect(p.getCapabilities!().softDelete).toBe(true);
     await p.deleteMany(['r1', 'r3']);
+    sent.length = 0;
     const params = { sort: [{ id: 'plays', desc: true }], pagination: { page: 2, pageSize: 2 } };
     const page = await p.getList(params);
     expect([ids(page.data), page.total]).toEqual([['r4', 'r2'], 5]);
+    expect(sent).toEqual([2]); // the server sent the page, not the table
     const either = { or: [{ field: 'plays', operator: 'eq', value: 1 }, { field: 'plays', operator: 'gte', value: 5 }] } as never;
     expect(ids((await p.getList({ filter: either, sort: [{ id: 'plays', desc: false }] })).data)).toEqual(['r5', 'r6']); // r1 is in the Trash
-    expect((await p.getList({ search: 'Row 3' })).total).toBe(0);
+    expect([(await p.getList({ search: 'Row 3' })).total, (await p.getList({ search: 'Row 4' })).total]).toEqual([0, 1]);
     const trashed = await p.trashed.getList({ sort: [{ id: 'plays', desc: false }], pagination: { page: 1, pageSize: 1 } });
     expect([ids(trashed.data), trashed.total]).toEqual([['r1'], 2]);
+    expect(trashed.data[0].deletedAt).toBe(DAY);
     await expect(p.getOne('r1')).rejects.toThrow();
   });
 
