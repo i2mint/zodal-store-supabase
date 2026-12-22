@@ -287,7 +287,8 @@ export function createMockSupabaseClient(
           break;
         }
         case 'update':
-          result = rows.filter(matches);
+          // PostgREST: an update that sets no column matches no row (JSON leaves out what is undefined).
+          result = Object.values(payload).some((v) => v !== undefined) ? rows.filter(matches) : [];
           for (const r of result) Object.assign(r, clone(payload));
           break;
         case 'delete':

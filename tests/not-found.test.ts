@@ -24,6 +24,24 @@ describe('a missing row rejects with NotFound', () => {
     await expect(p.getOne('same')).rejects.toThrow(/Supabase error/);
   });
 
+  it('an update that sets nothing gives the row as it is', async () => {
+    const p = make();
+    await p.create({ id: '1', name: 'a' });
+    for (const nothing of [{}, { name: undefined }]) {
+      expect(await p.update('1', nothing)).toEqual({ id: '1', name: 'a' });
+      expect(await p.updateMany(['1', 'x'], nothing)).toEqual([{ id: '1', name: 'a' }]);
+      await expect(p.update('x', nothing)).rejects.toMatchObject({ name: 'NotFound' });
+    }
+  });
+
+  it('an answer with neither rows nor an error (a 404 without a body) is a failure, not an empty table', async () => {
+    const answer = Promise.resolve({ data: null, error: null, count: null });
+    const builder: any = new Proxy({}, { get: (_t, key) => (key === 'then' ? answer.then.bind(answer) : () => builder) });
+    const p = createSupabaseProvider<Row>({ client: { from: () => builder } as any, table: 't' });
+    const calls = [() => p.getList({}), () => p.getOne('x'), () => p.create({ name: 'a' }), () => p.update('x', { name: 'a' }), () => p.updateMany(['x'], { name: 'a' }), () => p.delete('x'), () => p.upsert!({ id: 'x', name: 'a' })];
+    for (const call of calls) await expect(call()).rejects.toThrow(/neither rows nor an error/);
+  });
+
   it('reads the details PostgREST sends, in the words of each version; without them it is not known', () => {
     expect(matchedNoRow({ code: 'PGRST116', details: 'The result contains 0 rows' })).toBe(true);
     expect(matchedNoRow({ code: 'PGRST116', details: 'Results contain 0 rows, application/vnd.pgrst.object+json requires 1 row' })).toBe(true);
