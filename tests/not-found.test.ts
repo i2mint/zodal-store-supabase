@@ -24,9 +24,11 @@ describe('a missing row rejects with NotFound', () => {
     await expect(p.getOne('same')).rejects.toThrow(/Supabase error/);
   });
 
-  it('reads the details PostgREST sends, and their absence as no row', () => {
+  it('reads the details PostgREST sends, in the words of each version; without them it is not known', () => {
     expect(matchedNoRow({ code: 'PGRST116', details: 'The result contains 0 rows' })).toBe(true);
-    expect(matchedNoRow({ code: 'PGRST116' })).toBe(true);
+    expect(matchedNoRow({ code: 'PGRST116', details: 'Results contain 0 rows, application/vnd.pgrst.object+json requires 1 row' })).toBe(true);
+    expect(matchedNoRow({ code: 'PGRST116', details: 'Results contain 2 rows, application/vnd.pgrst.object+json requires 1 row' })).toBe(false);
+    expect(matchedNoRow({ code: 'PGRST116' })).toBe(false);
     expect(matchedNoRow({ code: 'PGRST116', details: 'The result contains 2 rows' })).toBe(false);
     expect(matchedNoRow({ code: 'PGRST205', details: null })).toBe(false); // no such table
   });

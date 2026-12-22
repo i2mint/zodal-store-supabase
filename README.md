@@ -66,7 +66,7 @@ await provider.delete(created.id);
 
 Compound filters (`and`, `or`, `not`) are supported, nested to any depth. `and` chains sequentially; `or` and `not` become a PostgREST logic tree passed to `.or()` (`not` over a compound is sent as `or=(not.or(...))` / `or=(not.and(...))`). A filter that cannot be expressed (an unknown operator, an empty `or`, a `null` value inside `or`/`not`) throws `UnsupportedFilterError` instead of being dropped.
 
-`delete` of a missing id rejects with `Item not found`; `updateMany` / `deleteMany` skip missing ids.
+`getOne`, `update` and `delete` of a missing id reject with an error named `NotFound` (`isNotFound` of `@zodal/store` 0.3); `updateMany` / `deleteMany` skip missing ids. A row that row-level security hides is a missing one: PostgREST does not tell them apart. An id of the wrong form for its column (not a uuid, say) is a `Supabase error`.
 
 ## Use from a menu
 

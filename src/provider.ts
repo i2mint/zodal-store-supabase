@@ -133,7 +133,8 @@ export function createSupabaseProvider<T extends Record<string, any>>(
         .select(idField);
 
       if (error) throw new Error(`Supabase error: ${error.message}`);
-      if (!data || data.length === 0) throw notFound(id);
+      if (!data) throw new Error('Supabase error: no answer to the delete (a 404 without a body: a wrong URL?)');
+      if (data.length === 0) throw notFound(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
