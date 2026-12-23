@@ -16,7 +16,14 @@ type TableAnswer = { data: unknown; error: unknown; status?: number };
 const REFUSED: TableAnswer = { data: null, error: { code: '42501', message: 'violates row-level security policy' }, status: 403 };
 const DOWN: TableAnswer = { data: null, error: { message: 'TypeError: fetch failed' }, status: 0 };
 const LOST: TableAnswer = { ...DOWN };
+const MALFORMED: TableAnswer = { data: null, error: { code: 'PGRST100', message: 'failed to parse filter' }, status: 400 };
 const KEPT: TableAnswer = { data: [], error: null, status: 200 }; // a delete that a policy keeps from the row
+
+/** What the server reads of an id in an `in` list: the client puts one with `,` or a bracket in quotes, and escapes nothing. */
+function asRead(id: string): string | undefined {
+  const sent = /[,()]/.test(id) ? `"${id}"` : id;
+  return sent.startsWith('"') ? /^"((?:[^"\\]|\\.)*)"$/.exec(sent)?.[1]!.replace(/\\(.)/g, '$1') : sent;
+}
 
 /** A table and a bucket. `table.answers` says what a kind of table request gets instead of its answer; `LOST`: it is done, and then the answer is lost. */
 function make(rows: Doc[] = [], contents: Record<string, string> = {}, contentFields = ['body', 'thumb']) {
@@ -26,16 +33,27 @@ function make(rows: Doc[] = [], contents: Record<string, string> = {}, contentFi
   const from = (name: string) => {
     const builder = mock.from(name);
     let kind = 'select';
+    let isMalformed = false;
     const proxy: any = new Proxy(builder, {
       get: (target, key: string) => {
         if (key === 'then') {
           const answer = table.answers(kind);
-          const run = () => target.then((result: any) => (kind === 'select' && Array.isArray(result.data) ? { ...result, data: table.reads(result.data) } : result));
+          const run = () => target.then((result: any) => (kind === 'select' && result.data ? { ...result, data: Array.isArray(result.data) ? table.reads(result.data) : table.reads([result.data])[0] } : result));
+          if (isMalformed) {
+            const refused = Promise.resolve(MALFORMED);
+            return refused.then.bind(refused);
+          }
           const given = answer === LOST ? run().then(() => answer) : answer ? Promise.resolve(answer) : run();
           return given.then.bind(given);
         }
-        return (...args: unknown[]) => {
+        return (...given: unknown[]) => {
+          let args = given;
           if (['insert', 'update', 'delete', 'upsert'].includes(key)) kind = key;
+          if (key === 'in') {
+            const ids = (args[1] as unknown[]).map((id) => (typeof id === 'string' ? asRead(id) : id));
+            isMalformed = ids.includes(undefined);
+            args = [args[0], ids];
+          }
           target[key](...args);
           return proxy;
         };
@@ -49,6 +67,7 @@ function make(rows: Doc[] = [], contents: Record<string, string> = {}, contentFi
   const held = () => Object.fromEntries([...objects].map(([path, value]) => [path.slice(2), value]));
   return { provider, table, state, objects, client: both, held, rows: () => mock.rows('t') as Doc[] };
 }
+const tick = () => new Promise((done) => setTimeout(done));
 const failure = (call: Promise<unknown>) => call.then(() => { throw new Error('expected a rejection'); }, (error: any) => error);
 
 describe('create', () => {
@@ -155,15 +174,43 @@ describe('update and setContent', () => {
   });
 
   it('say what was written when the content then fails, and can be repeated', async () => {
-    const { provider, state, held, rows } = make([{ id: '1', name: 'a' }], { '1/body': 'old', '1/thumb': 'old' });
+    const { provider, state, held, rows } = make([{ id: '1', name: 'a', body_mime: null, body_size: null, thumb_mime: null, thumb_size: null } as Doc], { '1/body': 'old', '1/thumb': 'old' });
     state.fails = (method, path) => (method === 'POST' && path.endsWith('/thumb') ? { status: 503, text: 'down' } : undefined);
     const change = { name: 'b', body: 'new', thumb: 'new' };
-    expect(await failure(provider.update('1', change))).toMatchObject({ message: expect.stringMatching(/^Item 1 was updated in part \(written: name, body\): Storage upload failed for thumb/), status: 503 });
+    expect(await failure(provider.update('1', change))).toMatchObject({ message: expect.stringMatching(/^Item 1 was updated in part \(written: name, body\), and its thumb may be the new one: Storage upload failed for thumb/), status: 503 });
     expect(held()).toEqual({ '1/body': 'new', '1/thumb': 'old' });
     state.fails = () => undefined;
     await provider.update('1', change);
     expect(held()).toEqual({ '1/body': 'new', '1/thumb': 'new' });
     expect(rows()[0]).toMatchObject({ name: 'b', body_mime: 'text/plain', thumb_mime: 'text/plain' });
+  });
+
+  it('put nothing back over what another writer changed meanwhile', async () => {
+    const { provider, client, state, rows } = make([{ id: '1', name: 'a', body_mime: 'text/plain', body_size: 3 } as Doc], { '1/body': 'old' });
+    let isTheirs = false;
+    state.fails = (method) => {
+      if (method !== 'POST') return undefined;
+      if (!isTheirs) void client.from('t').update({ body_mime: 'application/json', body_size: 9 }).eq('id', '1').then(() => {});
+      isTheirs = true;
+      return { status: 413, body: { statusCode: '413', error: 'Payload too large', message: 'too large' } };
+    };
+    await tick();
+    expect(await failure(provider.update('1', { body: 'mine' }))).toMatchObject({ status: 413 });
+    expect(rows()[0]).toMatchObject({ body_mime: 'application/json', body_size: 9 });
+  });
+
+  it('say that the content may be the new one when the upload has no answer', async () => {
+    const { provider, state, rows } = make([{ id: '1', name: 'a', body_mime: 'text/plain', body_size: 3 } as Doc], { '1/body': 'old' });
+    state.fails = (method) => (method === 'POST' ? { status: 503, text: 'down' } : undefined);
+    expect((await failure(provider.update('1', { body: 'mine' }))).message).toMatch(/^Item 1 was not updated, and its body may be the new one: /);
+    expect(rows()[0]).toMatchObject({ body_mime: 'text/plain', body_size: 3 });
+  });
+
+  it('name the columns that cannot be put back, for `select` leaves them out', async () => {
+    const { provider, table, state } = make([{ id: '1', name: 'a', body_mime: 'text/plain', body_size: 3 } as Doc], { '1/body': 'old' });
+    table.reads = (found) => found.map(({ id, name }) => ({ id, name }));
+    state.fails = (method) => (method === 'POST' ? { status: 413, body: { statusCode: '413', error: 'Payload too large', message: 'too large' } } : undefined);
+    expect((await failure(provider.update('1', { body: 'mine' }))).message).toMatch(/^Item 1 was updated in part \(written: body_mime/);
   });
 
   it('write the row once: a policy may refuse a second change', async () => {
@@ -331,6 +378,17 @@ describe('ids', () => {
     const { client, held, rows } = make([{ id: '1', name: 'a' }], { '1/body': 'one' });
     await createSupabaseBifurcatedProvider<Doc>({ client: client as any, table: 't', storageBucket: 'b', contentFields: ['body'], select: 'name' }).deleteMany(['1']);
     expect([held(), rows()]).toEqual([{}, []]);
+  });
+
+  it.each(['"x"', 'a\\,b', 'a,"b'])('an id that the client does not escape in a list goes, and no other: %s', async (id) => {
+    const others = ['x', 'a,b', 'a'];
+    const all = () => make([...others, id].map((one) => ({ id: one })), { [`${encodeURIComponent(id)}/body`]: 'text' });
+    const one = all();
+    await one.provider.delete(id);
+    expect(one.rows().map((row) => row.id)).toEqual(others);
+    const two = all();
+    await two.provider.deleteMany([id, 'a']);
+    expect(two.rows().map((row) => row.id)).toEqual(['x', 'a,b']);
   });
 
   it('a public URL names the object', () => {
