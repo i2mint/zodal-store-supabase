@@ -33,38 +33,38 @@ export function publicUrl(client: SupabaseClient, bucket: string, path: string):
   return url.includes(written) ? url.replace(written, () => written.replace(/[?#]/g, encodeURIComponent)) : url;
 }
 
-export interface UploadOptions {
-  /** Overrides the MIME type the content has or is given. */
-  mimeType?: string;
-  /** Leave an object that is there as it is. Storage decides, so two writers cannot both write. */
-  ifAbsent?: boolean;
+/** What is stored for a content value. */
+export interface StoredBody {
+  body: Blob | string;
+  size: number;
+  mime: string;
 }
 
-/** Store the content of `field`. Resolves with its size and type, or `null` when `ifAbsent` found an object there. */
-export async function uploadObject(
-  client: SupabaseClient, bucket: string, path: string, field: string, content: unknown,
-  { mimeType, ifAbsent = false }: UploadOptions = {},
-): Promise<{ size: number; mime: string } | null> {
-  let body: Blob | string;
-  let contentType = 'application/octet-stream';
-  if (content instanceof Blob) {
-    body = content;
-    contentType = content.type || contentType;
-  } else if (typeof content === 'string') {
-    body = content;
-    contentType = 'text/plain';
-  } else if (content instanceof Uint8Array || content instanceof ArrayBuffer) {
-    body = new Blob([content as BlobPart]);
-  } else {
-    body = JSON.stringify(content);
-    contentType = 'application/json';
+/** What is stored for `content`. `mimeType` overrides the type that the content has or is given. */
+export function bodyOf(content: unknown, mimeType?: string): StoredBody {
+  if (content instanceof Blob || content instanceof Uint8Array || content instanceof ArrayBuffer) {
+    const mime = mimeType ?? ((content instanceof Blob && content.type) || 'application/octet-stream');
+    // The client sends a Blob in a form, where only the Blob's own type counts.
+    const body = content instanceof Blob && content.type === mime ? content : new Blob([content as BlobPart], { type: mime });
+    return { body, size: body.size, mime };
   }
-  contentType = mimeType ?? contentType;
+  const isText = typeof content === 'string';
+  const body = isText ? content : JSON.stringify(content);
+  return { body, size: body.length, mime: mimeType ?? (isText ? 'text/plain' : 'application/json') };
+}
 
-  const { error } = await client.storage.from(bucket).upload(inUrl(path), body, { contentType, upsert: !ifAbsent });
-  if (error && ifAbsent && saysAlreadyThere(error)) return null;
+/**
+ * Store the content of `field`. With `ifAbsent` an object that is there is left as it is; Storage decides, so
+ * two writers cannot both write. Resolves with whether it was stored.
+ */
+export async function uploadObject(
+  client: SupabaseClient, bucket: string, path: string, field: string, { body, mime }: StoredBody,
+  { ifAbsent = false }: { ifAbsent?: boolean } = {},
+): Promise<boolean> {
+  const { error } = await client.storage.from(bucket).upload(inUrl(path), body, { contentType: mime, upsert: !ifAbsent });
+  if (error && ifAbsent && saysAlreadyThere(error)) return false;
   if (error) throw withAnswer(new Error(`Storage upload failed for ${field}: ${error.message}`, { cause: error }), error);
-  return { size: typeof body === 'string' ? body.length : body.size, mime: contentType };
+  return true;
 }
 
 /** Whether a value is a reference to content (what an item read from a bifurcated provider holds). */

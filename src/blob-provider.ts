@@ -28,7 +28,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
-import { contentToWrite, forEachId, inUrl, isMissingObject, objectPath, removeObjects, uploadObject } from './storage-errors.js';
+import { bodyOf, contentToWrite, forEachId, inUrl, isMissingObject, objectPath, removeObjects, uploadObject } from './storage-errors.js';
 import { withAnswer } from './supabase-error.js';
 
 export interface SupabaseStorageBlobOptions {
@@ -58,7 +58,7 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
 
   const contentOf = (data: object) => Object.fromEntries(Object.entries(data).filter(([key]) => contentSet.has(key)));
 
-  const putBlob = (id: string, field: string, content: unknown) => uploadObject(client, bucket, blobPath(id, field), field, content);
+  const putBlob = (id: string, field: string, content: unknown) => uploadObject(client, bucket, blobPath(id, field), field, bodyOf(content));
 
   /** The stored content of a field; `undefined` when there is none. */
   async function getBlob(id: string, field: string): Promise<Blob | undefined> {

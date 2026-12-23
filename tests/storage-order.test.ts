@@ -22,7 +22,7 @@ const KEPT: TableAnswer = { data: [], error: null, status: 200 }; // a delete th
 function make(rows: Doc[] = [], contents: Record<string, string> = {}, contentFields = ['body', 'thumb']) {
   const { client, objects, state } = storage();
   const mock = createMockSupabaseClient({ t: rows });
-  const table: { answers: (kind: string) => TableAnswer | undefined } = { answers: () => undefined };
+  const table: { answers: (kind: string) => TableAnswer | undefined; reads: (rows: any[]) => any[] } = { answers: () => undefined, reads: (rows) => rows };
   const from = (name: string) => {
     const builder = mock.from(name);
     let kind = 'select';
@@ -30,8 +30,9 @@ function make(rows: Doc[] = [], contents: Record<string, string> = {}, contentFi
       get: (target, key: string) => {
         if (key === 'then') {
           const answer = table.answers(kind);
-          const given = answer === LOST ? target.then(() => answer) : Promise.resolve(answer);
-          return answer ? given.then.bind(given) : target.then.bind(target);
+          const run = () => target.then((result: any) => (kind === 'select' && Array.isArray(result.data) ? { ...result, data: table.reads(result.data) } : result));
+          const given = answer === LOST ? run().then(() => answer) : answer ? Promise.resolve(answer) : run();
+          return given.then.bind(given);
         }
         return (...args: unknown[]) => {
           if (['insert', 'update', 'delete', 'upsert'].includes(key)) kind = key;
@@ -43,9 +44,10 @@ function make(rows: Doc[] = [], contents: Record<string, string> = {}, contentFi
     return proxy;
   };
   for (const [path, text] of Object.entries(contents)) objects.set(`b/${path}`, text);
-  const provider = createSupabaseBifurcatedProvider<Doc>({ client: { from, storage: client.storage } as any, table: 't', storageBucket: 'b', contentFields });
+  const both = { from, storage: client.storage };
+  const provider = createSupabaseBifurcatedProvider<Doc>({ client: both as any, table: 't', storageBucket: 'b', contentFields });
   const held = () => Object.fromEntries([...objects].map(([path, value]) => [path.slice(2), value]));
-  return { provider, table, state, objects, client, held, rows: () => mock.rows('t') as Doc[] };
+  return { provider, table, state, objects, client: both, held, rows: () => mock.rows('t') as Doc[] };
 }
 const failure = (call: Promise<unknown>) => call.then(() => { throw new Error('expected a rejection'); }, (error: any) => error);
 
@@ -68,7 +70,7 @@ describe('create', () => {
     expect([lost.held(), lost.rows().map((row) => row.name)]).toEqual([{ '1/body': 'text' }, ['a']]);
     // A row that a policy hides: only the insert says that it is there.
     const hidden = make();
-    hidden.table.answers = (kind) => (kind === 'insert' ? { data: null, error: { code: '23505', message: 'duplicate key' }, status: 409 } : { data: [], error: null });
+    hidden.table.answers = (kind) => (kind === 'insert' ? { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "t_pkey"' }, status: 409 } : { data: [], error: null });
     expect(await failure(hidden.provider.create({ id: '1', body: 'text' }))).toMatchObject({ code: '23505', status: 409 });
     expect(hidden.held()).toEqual({ '1/body': 'text' });
   });
@@ -80,6 +82,39 @@ describe('create', () => {
     expect((await failure(provider.create({ id: '1', body: 'text' }))).message).toBe(
       'Item 1 was not created, and content uploaded for it may be left (body): Supabase error: violates row-level security policy',
     );
+    expect(held()).toEqual({ '1/body': 'text' });
+  });
+
+  it('deletes no content that it did not upload: the item of a row that a policy hides', async () => {
+    const { provider, table, state, held } = make([], { '1/body': 'of the hidden row' });
+    table.answers = (kind) => (kind === 'select' ? { data: [], error: null } : undefined);
+    state.fails = (method) => (method === 'POST' ? { status: 413, body: { statusCode: '413', error: 'Payload too large', message: 'too large' } } : undefined);
+    expect(await failure(provider.create({ id: '1', body: 'text' }))).toMatchObject({ status: 413 });
+    expect(held()).toEqual({ '1/body': 'of the hidden row' });
+  });
+
+  it('keeps the content when the insert has no answer: the row may still come', async () => {
+    const { provider, table, held } = make();
+    for (const answer of [DOWN, { data: null, error: { message: 'upstream timed out' }, status: 504 }]) {
+      table.answers = (kind) => (kind === 'insert' ? answer : undefined);
+      expect((await failure(provider.create({ id: '1', body: 'text' }))).message).toMatch(/^Item 1 was not created, and content uploaded for it may be left \(body\)/);
+      expect(held()).toEqual({ '1/body': 'text' });
+    }
+  });
+
+  it('a value of another column that must be unique: takes the content back, or says that it cannot tell', async () => {
+    const taken = (details?: string) => ({ data: null, error: { code: '23505', details, message: 'duplicate key value violates unique constraint "t_slug_key"' }, status: 409 });
+    const { provider, table, held } = make();
+    table.answers = (kind) => (kind === 'insert' ? taken('Key (slug)=(x) already exists.') : undefined);
+    expect((await failure(provider.create({ id: '1', body: 'text' }))).message).toMatch(/^Supabase error: duplicate key/);
+    expect(held()).toEqual({});
+    table.answers = (kind) => (kind === 'insert' ? taken() : undefined); // row-level security: no details
+    await expect(provider.create({ body: 'text' })).rejects.toThrow(/^Supabase error/); // no other item can have the id it made
+    expect(held()).toEqual({});
+    await expect(provider.create({ id: '1', body: 'text' })).rejects.toThrow(/may be left/);
+    expect(held()).toEqual({ '1/body': 'text' });
+    table.answers = (kind) => (kind === 'insert' ? taken('Key (id)=(1) already exists.') : undefined);
+    await expect(provider.create({ id: '1', body: 'text' })).rejects.toThrow(/^Supabase error/);
     expect(held()).toEqual({ '1/body': 'text' });
   });
 
@@ -115,12 +150,28 @@ describe('update and setContent', () => {
     const { provider, state, held, rows } = make([{ id: '1', name: 'a' }], { '1/body': 'old', '1/thumb': 'old' });
     state.fails = (method, path) => (method === 'POST' && path.endsWith('/thumb') ? { status: 503, text: 'down' } : undefined);
     const change = { name: 'b', body: 'new', thumb: 'new' };
-    expect(await failure(provider.update('1', change))).toMatchObject({ message: expect.stringMatching(/^Item 1 was updated in part \(written: name, body\): Storage upload failed for thumb/), status: 503 });
+    expect(await failure(provider.update('1', change))).toMatchObject({ message: expect.stringMatching(/^Item 1 was updated in part \(its row, body\): Storage upload failed for thumb/), status: 503 });
     expect(held()).toEqual({ '1/body': 'new', '1/thumb': 'old' });
     state.fails = () => undefined;
     await provider.update('1', change);
     expect(held()).toEqual({ '1/body': 'new', '1/thumb': 'new' });
     expect(rows()[0]).toMatchObject({ name: 'b', body_mime: 'text/plain', thumb_mime: 'text/plain' });
+  });
+
+  it('write the row once: a policy may refuse a second change', async () => {
+    const { provider, table, held, rows } = make([{ id: '1', name: 'draft' }], { '1/body': 'old' });
+    let writes = 0;
+    table.answers = (kind) => (kind === 'update' && ++writes > 1 ? KEPT : undefined);
+    expect(await provider.update('1', { name: 'published', body: 'new' })).toMatchObject({ name: 'published' });
+    expect([held(), rows()]).toEqual([{ '1/body': 'new' }, [{ id: '1', name: 'published', body_mime: 'text/plain', body_size: 3 }]]);
+  });
+
+  it('store bytes and a Blob under the type that is asked for', async () => {
+    const { provider, objects } = make([{ id: '1' }]);
+    for (const [content, mimeType, type] of [[new Uint8Array([1]), 'image/png', 'image/png'], [new Blob(['x'], { type: 'image/gif' }), undefined, 'image/gif'], [new Blob(['x'], { type: 'image/gif' }), 'image/png', 'image/png']] as const) {
+      await provider.setContent!('1', 'body', content, { mimeType });
+      expect((objects.get('b/1/body') as Blob).type).toBe(type);
+    }
   });
 
   it('setContent with ifAbsent keeps what is there, and stores what is not', async () => {
@@ -188,6 +239,14 @@ describe('delete', () => {
     await expect(many.provider.deleteMany(['1'])).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/^Items 1 were not deleted/) });
   });
 
+  it('says that it is not confirmed when there is no answer, and leaves the items of the next requests', async () => {
+    const all = Array.from({ length: 101 }, (_, i) => ({ id: `r${i}` }));
+    const { provider, table, held } = make(all, Object.fromEntries(all.map(({ id }) => [`${id}/body`, id])));
+    table.answers = (kind) => (kind === 'delete' ? LOST : undefined);
+    await expect(provider.deleteMany(all.map((row) => row.id))).rejects.toThrow(/^Items r0, .*: any content they had was deleted, and it is not confirmed that they were: Supabase error: TypeError: fetch failed/);
+    expect(held()).toEqual({ 'r100/body': 'r100' });
+  });
+
   it('is repeated after a failure of the row delete, also when a cache still has the content (#10)', async () => {
     const { provider, table, state, held, rows } = make([{ id: '1' }], { '1/body': 'text' });
     state.isCached = true;
@@ -201,14 +260,46 @@ describe('delete', () => {
 });
 
 describe('ids', () => {
-  it.each(['a%20b', 'what?', 'c#', 'a\\b', 'é è', 'plain'])('%s: stored, read and deleted under itself', async (id) => {
-    const { provider, held } = make([{ id: 'other' }], { 'a b/body': 'another', 'what': 'another' });
+  it.each(['what?', 'a b', 'a+b&c', 'plain'])('%s: stored, read and deleted under itself', async (id) => {
+    const { provider, held } = make([{ id: 'other' }], { 'what': 'another' });
     const before = held();
     await provider.create({ id, body: 'text', thumb: 'small' });
     expect(held()).toEqual({ ...before, [`${id}/body`]: 'text', [`${id}/thumb`]: 'small' });
     expect(await (await provider.getContent!(id, 'body') as Blob).text()).toBe('text');
     await provider.delete(id);
     expect(held()).toEqual(before);
+  });
+
+  it.each(['a%20b', 'c#', 'a\\b', 'é'])('%s: refused by Storage, and nothing is stored under another id', async (id) => {
+    const { provider, held, rows } = make([{ id: 'a b' }], { 'a b/body': 'another' });
+    await expect(provider.create({ id, body: 'text' })).rejects.toThrow(/Invalid key/);
+    expect([held(), rows()]).toEqual([{ 'a b/body': 'another' }, [{ id: 'a b' }]]);
+  });
+
+  /** A server that writes the ids of its rows in its own way. */
+  const written = (as: (id: string) => unknown, rows: Doc[], contents: Record<string, string>) => {
+    const made = make(rows, contents);
+    made.table.reads = (found) => found.map((row) => ({ ...row, id: as(row.id) }));
+    return made;
+  };
+
+  it('a big number that JSON rounds to the id of another item: only the one that was named goes', async () => {
+    const [named, other] = ['9007199254740993', '9007199254740992'];
+    const { provider, held, rows } = written(Number, [{ id: named }, { id: other }], { [`${named}/body`]: 'named', [`${other}/body`]: 'other' });
+    await provider.deleteMany([named]);
+    expect([held(), rows()]).toEqual([{ [`${other}/body`]: 'other' }, [{ id: other }]]);
+  });
+
+  it('an id that the server writes in another way: its content goes with it', async () => {
+    const { provider, held, rows } = written((id) => id.toLowerCase(), [{ id: 'AB-1' }, { id: 'AB-2' }], { 'AB-1/body': 'one', 'AB-2/body': 'two' });
+    await provider.deleteMany(['AB-1', 'x']);
+    expect([held(), rows()]).toEqual([{ 'AB-2/body': 'two' }, [{ id: 'AB-2' }]]);
+  });
+
+  it('deleteMany finds the items also when `select` leaves the id out', async () => {
+    const { client, held, rows } = make([{ id: '1', name: 'a' }], { '1/body': 'one' });
+    await createSupabaseBifurcatedProvider<Doc>({ client: client as any, table: 't', storageBucket: 'b', contentFields: ['body'], select: 'name' }).deleteMany(['1']);
+    expect([held(), rows()]).toEqual([{}, []]);
   });
 
   it('a public URL names the object', () => {
@@ -237,6 +328,17 @@ it('a table error has the status and the code of the answer', async () => {
     expect(await failure(call(answer(REFUSED)))).toMatchObject({ status: 403, code: '42501', message: 'Supabase error: violates row-level security policy' });
     expect((await failure(call(answer(DOWN)))).status).toBeUndefined();
   }
+});
+
+it('what is not about the record is not said to be refused: a bad token, a lock, a database that is read-only', async () => {
+  const { provider, table, state } = make([{ id: '1' }]);
+  const upload = (body: object) => { state.fails = () => ({ status: 400, body }); return failure(provider.setContent!('1', 'body', 'x')); };
+  expect(await upload({ statusCode: '403', error: 'Unauthorized', message: 'jwt expired' })).toMatchObject({ status: 401 });
+  expect(await upload({ statusCode: '403', error: 'Unauthorized', message: 'new row violates row-level security policy' })).toMatchObject({ status: 403 });
+  expect((await upload({ statusCode: '423', error: 'ResourceLocked', message: 'locked' })).status).toBeUndefined();
+  table.answers = () => ({ data: null, error: { code: '25006', message: 'cannot execute UPDATE in a read-only transaction' }, status: 405 });
+  const error = await failure(provider.update('1', { name: 'a' }));
+  expect([error.status, error.code]).toEqual([undefined, '25006']);
 });
 
 const cases = await testing.contentContract({

@@ -11,6 +11,9 @@ export const NO_OBJECT: Answer = { status: 400, body: { statusCode: '404', error
 export const NO_BUCKET: Answer = { status: 400, body: { statusCode: '404', error: 'Bucket not found', message: 'Bucket not found' } };
 export const DUPLICATE: Answer = { status: 400, body: { statusCode: '409', error: 'Duplicate', message: 'The resource already exists' } };
 
+/** What Storage accepts as the name of an object. */
+const VALID_KEY = /^[\w/!\-.*'() &$@=;:+,?]*$/;
+
 /** What a request body holds: the client wraps a Blob in a form. */
 const contentOf = (body: any): unknown => (body instanceof FormData ? [...body.values()].at(-1) : body);
 
@@ -26,6 +29,7 @@ export function storage() {
     const reply = (a: Answer) => new Response(a.text ?? JSON.stringify(a.body), { status: a.status });
     if (failure) return reply(failure);
     if (init.method === 'POST') {
+      if (!VALID_KEY.test(path)) return reply({ status: 400, body: { statusCode: '400', error: 'InvalidKey', message: `Invalid key: ${path}` } });
       if (objects.has(path) && new Headers(init.headers).get('x-upsert') !== 'true') return reply(DUPLICATE);
       objects.set(path, contentOf(init.body));
       return reply({ status: 200, body: { Key: path, Id: '1' } });

@@ -9,8 +9,8 @@
  * Metadata table stores reference columns: {field}_url, {field}_size, {field}_mime
  *
  * The two share no transaction, so each write goes in the order that loses nothing, or says what it left:
- *   - `create` uploads, then inserts the row; when that fails it deletes what it uploaded.
- *   - `update` writes the row's own fields first, since replaced content cannot be brought back.
+ *   - `create` uploads, then inserts the row; when that is refused it deletes what it uploaded.
+ *   - `update` writes the row first, since replaced content cannot be brought back.
  *   - `delete` reads the item, then deletes the content first: left behind, it would go to a later item with
  *     this id.
  */
@@ -19,8 +19,8 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
 import { createSupabaseProvider } from './provider.js';
-import { assertContent, contentToWrite, forEachId, inUrl, objectPath, publicUrl, removeObjects, uploadObject, type UploadOptions } from './storage-errors.js';
-import { isDuplicate, withAnswer } from './supabase-error.js';
+import { assertContent, bodyOf, contentToWrite, forEachId, inUrl, objectPath, publicUrl, removeObjects, uploadObject, type StoredBody } from './storage-errors.js';
+import { isIdTaken, isRefused, tableError, withAnswer } from './supabase-error.js';
 
 /** Content reference — matches @zodal/core ContentRef (available in >= 0.2.0). */
 export interface ContentRef {
@@ -33,8 +33,10 @@ export interface ContentRef {
   size?: number;
 }
 
-/** How many ids one request asks about: they go in its URL, and a server caps the rows of an answer. */
+/** How many ids one request names: they go in its URL, and a server caps the rows of an answer. */
 const IDS_PER_REQUEST = 100;
+const inChunks = (ids: string[]): string[][] =>
+  Array.from({ length: Math.ceil(ids.length / IDS_PER_REQUEST) }, (_, i) => ids.slice(i * IDS_PER_REQUEST, (i + 1) * IDS_PER_REQUEST));
 
 const NOT_ALLOWED = 'the row is still there (does a policy allow the delete?)';
 const isGone = (error: unknown): boolean => (error as Error | null)?.name === 'NotFound';
@@ -122,14 +124,12 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     return ref;
   }
 
-  const upload = (id: string, field: string, content: unknown, how?: UploadOptions) =>
-    uploadObject(client, storageBucket, storagePath(id, field), field, content, how);
+  const upload = (id: string, field: string, body: StoredBody, how?: { ifAbsent?: boolean }) =>
+    uploadObject(client, storageBucket, storagePath(id, field), field, body, how);
 
-  /** Upload content. Resolves with the row's columns that describe it. */
-  async function uploadContent(id: string, field: string, content: unknown): Promise<Record<string, any>> {
-    const info = await upload(id, field, content);
-    return { ...(info?.mime ? { [`${field}_mime`]: info.mime } : {}), ...(info?.size ? { [`${field}_size`]: info.size } : {}) };
-  }
+  /** The row's columns that describe the content. */
+  const describing = (bodies: [field: string, body: StoredBody][]): Record<string, any> =>
+    Object.fromEntries(bodies.flatMap(([field, { mime, size }]) => [[`${field}_mime`, mime], ...(size ? [[`${field}_size`, size]] : [])]));
 
   async function downloadContent(id: string, field: string): Promise<Blob> {
     const { data, error } = await client.storage
@@ -144,19 +144,29 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     await removeObjects(client, storageBucket, contentFields.map((field) => storagePath(id, field)));
   }
 
-  /** Those of `ids` that have an item, as strings. */
+  /** The ids in the rows whose id is one of `ids`, as the server writes them. */
+  async function idsInTable(ids: string[]): Promise<unknown[]> {
+    const { data, error, status } = await client.from(table).select(idField).in(idField, ids);
+    if (error) throw tableError(error, status);
+    return ((data ?? []) as unknown as Record<string, unknown>[]).map((row) => row[idField]);
+  }
+
+  const exists = async (id: string): Promise<boolean> => (await idsInTable([id])).length > 0;
+
+  /** Those of `ids` that have an item, as they were given: content is stored under that. */
   async function existingIds(ids: string[]): Promise<string[]> {
-    const asked = [...new Set(ids.map(String))];
     const found: string[] = [];
-    for (let i = 0; i < asked.length; i += IDS_PER_REQUEST) {
-      const value = asked.slice(i, i + IDS_PER_REQUEST);
-      const { data } = await metaProvider.getList({ filter: { field: idField, operator: 'in', value }, pagination: { page: 1, pageSize: value.length } });
-      found.push(...data.map((item) => String(item[idField])));
+    for (const asked of inChunks([...new Set(ids.map(String))])) {
+      const rows = await idsInTable(asked);
+      // The server may write an id in another way (a uuid in lower case), and a big number is rounded here, to
+      // what may be the id of another item. Then each is asked for by itself.
+      const isAsGiven = new Set(rows).size === rows.length
+        && rows.every((id) => asked.includes(String(id)) && (typeof id !== 'number' || Number.isSafeInteger(id)));
+      if (isAsGiven) found.push(...asked.filter((id) => rows.some((row) => String(row) === id)));
+      else for (const id of asked) if (await exists(id)) found.push(id);
     }
     return found;
   }
-
-  const exists = async (id: string): Promise<boolean> => (await existingIds([id])).length > 0;
 
   /** The error of a write that was done in part: `message` says what, then why. */
   function inPart(message: string, cause: unknown): Error {
@@ -164,36 +174,39 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     return withAnswer(new Error(`${message}: ${reason}`, { cause }), cause);
   }
 
-  /** Undo the uploads of a create that failed with `cause`. Resolves with the error to throw. */
-  async function takeBack(id: string, fields: string[], cause: unknown): Promise<unknown> {
+  /**
+   * Undo the uploads of a create that failed with `cause`; `isNew` when no item can have had its id. Content is
+   * deleted only when no row can go with it. Resolves with the error to throw.
+   */
+  async function takeBack(id: string, fields: string[], cause: unknown, { isNew, isInserted }: { isNew: boolean; isInserted: boolean }): Promise<unknown> {
+    const maybeLeft = () => inPart(`Item ${id} was not created, and content uploaded for it may be left (${fields.join(', ')})`, cause);
     try {
-      // Content of a row that is there after all is kept: another create made it, or only the answer to this one was lost.
-      if (!isDuplicate(cause) && !(await exists(id))) await removeObjects(client, storageBucket, fields.map((field) => storagePath(id, field)));
+      const isTaken = isNew ? false : isIdTaken(cause, { table, idField });
+      if (isTaken || (await exists(id))) return cause; // another create made it, or only the answer to this one was lost
+      // No answer to the insert: the row may still come, and would have no content.
+      if (isTaken === undefined || (isInserted && !isRefused(cause))) return maybeLeft();
+      await removeObjects(client, storageBucket, fields.map((field) => storagePath(id, field)));
       return cause;
     } catch {
-      return inPart(`Item ${id} was not created, and content uploaded for it may be left (${fields.join(', ')})`, cause);
+      return maybeLeft();
     }
   }
 
   async function update(id: string, data: Record<string, any>): Promise<T> {
     const { meta, content } = splitData(data);
-    const toWrite = contentToWrite(content, id);
-    // The row first, or a read of it: it says whether there is such an item to give content to.
-    const own = Object.keys(meta);
-    let row = own.length > 0 ? await metaProvider.update(id, meta) : await metaProvider.getOne(id);
-    if (toWrite.length === 0) return addContentRefs(row) as T;
-
+    const bodies = contentToWrite(content, id).map(([field, value]): [string, StoredBody] => [field, bodyOf(value)]);
+    // The row first: it says whether there is such an item to give content to. In one request, since a policy
+    // may let this one through and, by what it writes, not a second.
+    const change = { ...meta, ...describing(bodies) };
+    const row = Object.keys(change).length > 0 ? await metaProvider.update(id, change) : await metaProvider.getOne(id);
     const written: string[] = [];
     try {
-      const refMeta: Record<string, any> = {};
-      for (const [field, value] of toWrite) {
-        Object.assign(refMeta, await uploadContent(id, field, value));
+      for (const [field, body] of bodies) {
+        await upload(id, field, body);
         written.push(field);
       }
-      row = await metaProvider.update(id, refMeta);
     } catch (error) {
-      const done = [...own, ...written];
-      throw done.length > 0 ? inPart(`Item ${id} was updated in part (written: ${done.join(', ')})`, error) : error;
+      throw inPart(`Item ${id} was updated in part (its row${written.map((field) => `, ${field}`).join('')})`, error);
     }
     return addContentRefs(row) as T;
   }
@@ -246,24 +259,28 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       // A create with an existing id is refused by the table, but only after the
       // upload, which would overwrite that item's content: check first.
       if (given != null && Object.keys(content).length > 0 && (await exists(id))) {
-        throw new Error(`Item already exists: ${id}`);
+        throw withAnswer(new Error(`Item already exists: ${id}`), { status: 409, code: '23505' });
       }
 
-      // Upload content first (to get size/mime for metadata)
-      const toWrite = contentToWrite(content);
-      const refMeta: Record<string, any> = {};
-      const tried: string[] = [];
+      const bodies = contentToWrite(content).map(([field, value]): [string, StoredBody] => [field, bodyOf(value)]);
+      const columns = describing(bodies);
+      const uploaded: string[] = [];
+      let isInserted = false;
       try {
-        for (const [field, value] of toWrite) {
-          tried.push(field);
-          Object.assign(refMeta, await uploadContent(id, field, value));
+        for (const [field, body] of bodies) {
+          await upload(id, field, body).catch((error) => {
+            if (!isRefused(error)) uploaded.push(field); // it may have been stored
+            throw error;
+          });
+          uploaded.push(field);
           const url = publicUrl(client, storageBucket, storagePath(id, field));
-          if (url) refMeta[`${field}_url`] = url;
+          if (url) columns[`${field}_url`] = url;
         }
+        isInserted = true;
         // Create metadata with content reference columns
-        return addContentRefs(await metaProvider.create({ ...meta, ...refMeta })) as T;
+        return addContentRefs(await metaProvider.create({ ...meta, ...columns })) as T;
       } catch (error) {
-        throw tried.length > 0 ? await takeBack(id, tried, error) : error;
+        throw uploaded.length > 0 ? await takeBack(id, uploaded, error, { isNew: given == null, isInserted }) : error;
       }
     },
 
@@ -296,14 +313,20 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     async deleteMany(ids: string[]): Promise<void> {
       // Ids with no item are skipped (the DataProvider contract), and what is stored under them is left.
       // An item whose content could not be deleted is kept; the others go with theirs.
-      const { done, failure } = await forEachId(await existingIds(ids), deleteContent);
-      if (done.length > 0) {
-        const notDeleted = (which: string[], error: unknown) => inPart(`Items ${which.join(', ')} were not deleted, but any content they had was`, error);
-        await metaProvider.deleteMany(done).catch((error) => { throw notDeleted(done, error); });
-        const kept = await existingIds(done);
-        if (kept.length > 0) throw notDeleted(kept, new Error(NOT_ALLOWED));
+      let failed: { error: unknown } | undefined;
+      for (const some of inChunks(await existingIds(ids))) {
+        const { done, failure } = await forEachId(some, deleteContent);
+        failed ??= failure;
+        if (done.length === 0) continue;
+        const items = `Items ${done.join(', ')}`;
+        const notConfirmed = (error: unknown) => inPart(`${items}: any content they had was deleted, and it is not confirmed that they were`, error);
+        await metaProvider.deleteMany(done).catch((error) => {
+          throw isRefused(error) ? inPart(`${items} were not deleted, but any content they had was`, error) : notConfirmed(error);
+        });
+        const kept = await existingIds(done).catch((error) => { throw notConfirmed(error); });
+        if (kept.length > 0) throw inPart(`Items ${kept.join(', ')} were not deleted, but any content they had was`, new Error(NOT_ALLOWED));
       }
-      if (failure) throw failure.error;
+      if (failed) throw failed.error;
     },
 
     getCapabilities(): ProviderCapabilities {
@@ -321,12 +344,12 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       return downloadContent(id, field);
     },
 
-    async setContent(id: string, field: string, content: unknown, init: UploadOptions = {}): Promise<ContentRef> {
+    async setContent(id: string, field: string, content: unknown, init: { mimeType?: string; ifAbsent?: boolean } = {}): Promise<ContentRef> {
       if (!contentSet.has(field)) throw new Error(`'${field}' is not a content field`);
       assertContent(field, content);
       const row = await metaProvider.getOne(id); // no content for an item that does not exist
-      const stored = await upload(id, field, content, { mimeType: init.mimeType, ifAbsent: init.ifAbsent });
-      return stored ? toContentRef(id, field) : toContentRef(id, field, row);
+      const isStored = await upload(id, field, bodyOf(content, init.mimeType), { ifAbsent: init.ifAbsent });
+      return toContentRef(id, field, isStored ? undefined : row);
     },
   } as DataProvider<T>;
 }
