@@ -92,7 +92,7 @@ function applyCondition<Q extends Record<string, any>>(
     case 'contains': return q.ilike(field, `%${value}%`);
     case 'startsWith': return q.ilike(field, `${value}%`);
     case 'endsWith': return q.ilike(field, `%${value}`);
-    case 'in': return q.in(field, asArray(value, condition));
+    case 'in': return whereIn(q, field, asArray(value, condition));
     case 'notIn': return q.not(field, 'in', listValue(asArray(value, condition)));
     case 'arrayContains': return q.contains(field, [value]);
     case 'arrayContainsAny': return q.overlaps(field, asArray(value, condition));
@@ -190,6 +190,15 @@ function asArray(value: unknown, condition: FilterCondition): unknown[] {
   throw new UnsupportedFilterError(
     `"${condition.operator}" on "${condition.field}" needs an array value, got ${JSON.stringify(value)}`,
   );
+}
+
+/**
+ * Match the rows whose `field` is one of `values`. The client's own `in` puts a value with `,` or a bracket in
+ * quotes, but escapes nothing: one with `"` or `\` would name another row. Those lists are written here.
+ */
+export function whereIn(query: any, field: string, values: readonly unknown[]): any {
+  const isEscaped = values.some((value) => typeof value === 'string' && /["\\]/.test(value));
+  return isEscaped ? query.filter(field, 'in', listValue([...new Set(values)])) : query.in(field, values);
 }
 
 /** A PostgREST list, `("a","b",3)`. */

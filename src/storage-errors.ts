@@ -33,6 +33,12 @@ export function publicUrl(client: SupabaseClient, bucket: string, path: string):
   return url.includes(written) ? url.replace(written, () => written.replace(/[?#]/g, encodeURIComponent)) : url;
 }
 
+/** A uuid as PostgreSQL writes it, for any of the forms it reads (upper case, braces, no hyphens); `undefined` for another id. */
+export function uuidAsWritten(id: string): string | undefined {
+  const hex = id.replace(/^\{(.*)\}$/, '$1').replace(/-/g, '').toLowerCase();
+  return /^[0-9a-f]{32}$/.test(hex) ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-') : undefined;
+}
+
 /** What is stored for a content value. */
 export interface StoredBody {
   body: Blob | string;

@@ -354,6 +354,7 @@ export function createMockSupabaseClient(
           const pred = leaf(f, o, parseNotValue(o, v));
           return (row) => not3(pred(row));
         }),
+      filter: (f: string, o: string, v: unknown) => where(() => leaf(f, o, parseNotValue(o, v))),
       or: (clause: string) => where(() => parseOrClause(clause)),
 
       order(column: string, opts: { ascending?: boolean } = {}) {
