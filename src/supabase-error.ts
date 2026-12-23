@@ -30,6 +30,7 @@ const mayPass = (status: number | undefined, { code }: Answered): boolean => sta
 export function withAnswer<E extends Error>(error: E, answer: unknown, httpStatus?: number): E {
   const given = (answer ?? {}) as Answered;
   const status = failureStatus(given.statusCode) ?? failureStatus(given.status) ?? failureStatus(httpStatus);
+  if (status === undefined) return error; // no answer: a `code` there is the network's (`ECONNRESET`), not the server's
   const known = isAboutTheToken(status, given) ? 401 : mayPass(status, given) ? undefined : status;
   return Object.assign(error, known === undefined ? {} : { status: known }, given.code ? { code: given.code } : {});
 }
@@ -37,6 +38,12 @@ export function withAnswer<E extends Error>(error: E, answer: unknown, httpStatu
 /** The error for a table request that failed. `status`: the client gives it beside `error`, not in it. */
 export function tableError(error: { message: string; code?: string }, status?: number): Error {
   return withAnswer(new Error(`Supabase error: ${error.message}`, { cause: error }), error, status);
+}
+
+/** The rows of an answer. The client gives neither rows nor an error for a 404 without a body, which is no empty table. */
+export function answered<R>(data: R | null): R {
+  if (data == null) throw new Error('Supabase error: an answer with neither rows nor an error (a wrong URL?)');
+  return data;
 }
 
 /** Did the server refuse, so that the request is over and nothing was done? Without such an answer it may still be under way. */
@@ -54,5 +61,6 @@ export function isIdTaken(error: unknown, { table, idField }: { table: string; i
   const { details, message } = ((error as Error).cause ?? {}) as { details?: unknown; message?: unknown };
   const columns = /^Key \((.*?)\)=/.exec(String(details))?.[1];
   if (columns !== undefined) return columns.replaceAll('"', '') === idField;
-  return String(message).includes(`"${table}_pkey"`) ? true : undefined;
+  // The key of a table is `id`, unless told otherwise; another `idField` may be a second unique column.
+  return idField === 'id' && String(message).includes(`"${table}_pkey"`) ? true : undefined;
 }

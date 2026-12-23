@@ -77,11 +77,11 @@ An error of a table or of Storage carries the `status` and the `code` of the ans
 | Call | What is left |
 |---|---|
 | `create`, refused | nothing: what was uploaded is deleted again. Content of a row that is there after all is kept. |
-| `create`, without an answer to the insert | the content, since the row may still come. The error says that it may be left. So it does when a value that must be unique is taken and PostgreSQL does not name the column (it does not, under row-level security). |
-| `update` | the row is written first, so one that is refused keeps its content. If the content then fails, the error says what was written, and the call can be repeated. |
+| `create`, without an answer to an upload or to the insert | the content, since the row may still come, or another item's content be there. The error says that it may be left. So it does when a value that must be unique is taken and PostgreSQL does not name the column (it does not, under row-level security). |
+| `update` | the row is written first, so one that is refused keeps its content. If the content then fails, the row's type and size of it are put back, the error says what was written, and the call can be repeated. |
 | `updateMany` with a reference to content | nothing is written when any of the items refuses it |
 | `setContent`, `update` of an id without an item | nothing: they reject with `NotFound` before any upload |
-| `delete`, `deleteMany` | the content is deleted first. An id without an item, or a row that cannot be read, keeps what is stored under it. |
+| `delete`, `deleteMany` | the content is deleted first. An id without an item, or a row that cannot be read, keeps what is stored under it. If the row then fails, the error says that the content is gone. |
 
 One case cannot be prevented from here: when a policy lets a user delete an item's objects but not its row, the content goes, the row stays, and the error says so. Give both the same policy.
 

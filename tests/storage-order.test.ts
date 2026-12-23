@@ -93,9 +93,17 @@ describe('create', () => {
     expect(held()).toEqual({ '1/body': 'of the hidden row' });
   });
 
+  it('deletes no content when it is not known whether it wrote it', async () => {
+    const { provider, table, state, held } = make([], { '1/body': 'of the hidden row' });
+    table.answers = (kind) => (kind === 'select' ? { data: [], error: null } : undefined);
+    state.fails = (method) => (method === 'POST' ? { status: 503, text: 'down' } : undefined);
+    expect(await failure(provider.create({ id: '1', body: 'text' }))).toMatchObject({ status: 503, message: expect.stringMatching(/may be left \(body\)/) });
+    expect(held()).toEqual({ '1/body': 'of the hidden row' });
+  });
+
   it('keeps the content when the insert has no answer: the row may still come', async () => {
     const { provider, table, held } = make();
-    for (const answer of [DOWN, { data: null, error: { message: 'upstream timed out' }, status: 504 }]) {
+    for (const answer of [DOWN, { data: null, error: { code: 'ECONNRESET', message: 'fetch failed' }, status: 0 }, { data: null, error: { message: 'upstream timed out' }, status: 504 }]) {
       table.answers = (kind) => (kind === 'insert' ? answer : undefined);
       expect((await failure(provider.create({ id: '1', body: 'text' }))).message).toMatch(/^Item 1 was not created, and content uploaded for it may be left \(body\)/);
       expect(held()).toEqual({ '1/body': 'text' });
@@ -150,7 +158,7 @@ describe('update and setContent', () => {
     const { provider, state, held, rows } = make([{ id: '1', name: 'a' }], { '1/body': 'old', '1/thumb': 'old' });
     state.fails = (method, path) => (method === 'POST' && path.endsWith('/thumb') ? { status: 503, text: 'down' } : undefined);
     const change = { name: 'b', body: 'new', thumb: 'new' };
-    expect(await failure(provider.update('1', change))).toMatchObject({ message: expect.stringMatching(/^Item 1 was updated in part \(its row, body\): Storage upload failed for thumb/), status: 503 });
+    expect(await failure(provider.update('1', change))).toMatchObject({ message: expect.stringMatching(/^Item 1 was updated in part \(written: name, body\): Storage upload failed for thumb/), status: 503 });
     expect(held()).toEqual({ '1/body': 'new', '1/thumb': 'old' });
     state.fails = () => undefined;
     await provider.update('1', change);
@@ -164,6 +172,19 @@ describe('update and setContent', () => {
     table.answers = (kind) => (kind === 'update' && ++writes > 1 ? KEPT : undefined);
     expect(await provider.update('1', { name: 'published', body: 'new' })).toMatchObject({ name: 'published' });
     expect([held(), rows()]).toEqual([{ '1/body': 'new' }, [{ id: '1', name: 'published', body_mime: 'text/plain', body_size: 3 }]]);
+  });
+
+  it('put back what the row said of the content when the new one is refused', async () => {
+    const seed = { id: '1', name: 'a', body_mime: 'text/plain', body_size: 3 };
+    const { provider, table, state, held, rows } = make([seed as Doc], { '1/body': 'old' });
+    state.fails = (method) => (method === 'POST' ? { status: 413, body: { statusCode: '413', error: 'Payload too large', message: 'too large' } } : undefined);
+    const big = new Blob(['12345678'], { type: 'image/png' });
+    expect((await failure(provider.update('1', { body: big }))).message).toMatch(/^Storage upload failed for body/); // nothing was changed
+    expect([held(), rows()]).toEqual([{ '1/body': 'old' }, [seed]]);
+    let writes = 0;
+    table.answers = (kind) => (kind === 'update' && ++writes > 1 ? REFUSED : undefined);
+    expect((await failure(provider.update('1', { name: 'b', body: big }))).message).toMatch(/^Item 1 was updated in part \(written: name, body_mime, body_size\)/);
+    expect(held()).toEqual({ '1/body': 'old' });
   });
 
   it('store bytes and a Blob under the type that is asked for', async () => {
@@ -229,21 +250,21 @@ describe('delete', () => {
     const one = seed();
     one.table.answers = (kind) => (kind === 'delete' ? KEPT : undefined);
     const error = await failure(one.provider.delete('1'));
-    expect(error.message).toBe('Item 1 was not deleted, but any content it had was: the row is still there (does a policy allow the delete?)');
+    expect(error.message).toBe('Any content of 1 was deleted, but not the row: it is still there (does a policy allow the delete?)');
     expect(error.name).toBe('Error'); // not NotFound: the item is there
     expect([one.held(), one.rows().map((row) => row.id)]).toEqual([{ '2/body': 'two' }, ['1', '2']]);
     const many = seed();
     many.table.answers = (kind) => (kind === 'delete' ? KEPT : undefined);
-    await expect(many.provider.deleteMany(['1', '2'])).rejects.toThrow('Items 1, 2 were not deleted, but any content they had was: the row is still there');
+    await expect(many.provider.deleteMany(['1', '2'])).rejects.toThrow('Any content of 1, 2 was deleted, but not the row: it is still there');
     many.table.answers = (kind) => (kind === 'delete' ? REFUSED : undefined);
-    await expect(many.provider.deleteMany(['1'])).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/^Items 1 were not deleted/) });
+    await expect(many.provider.deleteMany(['1'])).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/^Any content of 1 was deleted, but not the row: Supabase error/) });
   });
 
   it('says that it is not confirmed when there is no answer, and leaves the items of the next requests', async () => {
     const all = Array.from({ length: 101 }, (_, i) => ({ id: `r${i}` }));
     const { provider, table, held } = make(all, Object.fromEntries(all.map(({ id }) => [`${id}/body`, id])));
     table.answers = (kind) => (kind === 'delete' ? LOST : undefined);
-    await expect(provider.deleteMany(all.map((row) => row.id))).rejects.toThrow(/^Items r0, .*: any content they had was deleted, and it is not confirmed that they were: Supabase error: TypeError: fetch failed/);
+    await expect(provider.deleteMany(all.map((row) => row.id))).rejects.toThrow(/^Any content of r0, .* was deleted, and it is not confirmed that the row was: Supabase error: TypeError: fetch failed/);
     expect(held()).toEqual({ 'r100/body': 'r100' });
   });
 
@@ -294,6 +315,16 @@ describe('ids', () => {
     const { provider, held, rows } = written((id) => id.toLowerCase(), [{ id: 'AB-1' }, { id: 'AB-2' }], { 'AB-1/body': 'one', 'AB-2/body': 'two' });
     await provider.deleteMany(['AB-1', 'x']);
     expect([held(), rows()]).toEqual([{ 'AB-2/body': 'two' }, [{ id: 'AB-2' }]]);
+  });
+
+  it('a server that gives fewer rows than there are, or none and no error: no item is taken for missing', async () => {
+    const all = Array.from({ length: 80 }, (_, i) => ({ id: `r${i}` }));
+    const { provider, table, rows } = make(all);
+    table.reads = (found) => found.slice(0, 50);
+    await provider.deleteMany(all.map((row) => row.id));
+    expect(rows()).toEqual([]);
+    table.answers = () => ({ data: null, error: null, status: 404 });
+    for (const call of [provider.deleteMany(['1']), provider.updateMany(['1'], { name: 'a' }), provider.create({ id: '1', body: 'text' })]) await expect(call).rejects.toThrow(/neither rows nor an error/);
   });
 
   it('deleteMany finds the items also when `select` leaves the id out', async () => {

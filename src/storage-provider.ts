@@ -20,7 +20,7 @@ import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
 import { createSupabaseProvider } from './provider.js';
 import { assertContent, bodyOf, contentToWrite, forEachId, inUrl, objectPath, publicUrl, removeObjects, uploadObject, type StoredBody } from './storage-errors.js';
-import { isIdTaken, isRefused, tableError, withAnswer } from './supabase-error.js';
+import { answered, isIdTaken, isRefused, tableError, withAnswer } from './supabase-error.js';
 
 /** Content reference — matches @zodal/core ContentRef (available in >= 0.2.0). */
 export interface ContentRef {
@@ -38,8 +38,6 @@ const IDS_PER_REQUEST = 100;
 const inChunks = (ids: string[]): string[][] =>
   Array.from({ length: Math.ceil(ids.length / IDS_PER_REQUEST) }, (_, i) => ids.slice(i * IDS_PER_REQUEST, (i + 1) * IDS_PER_REQUEST));
 
-const NOT_ALLOWED = 'the row is still there (does a policy allow the delete?)';
-const isGone = (error: unknown): boolean => (error as Error | null)?.name === 'NotFound';
 
 export interface SupabaseBifurcatedOptions {
   /** Supabase client instance. */
@@ -144,23 +142,24 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     await removeObjects(client, storageBucket, contentFields.map((field) => storagePath(id, field)));
   }
 
-  /** The ids in the rows whose id is one of `ids`, as the server writes them. */
-  async function idsInTable(ids: string[]): Promise<unknown[]> {
-    const { data, error, status } = await client.from(table).select(idField).in(idField, ids);
+  /** The ids in the rows whose id is one of `ids`, as the server writes them, and how many there are: it may give fewer. */
+  async function idsInTable(ids: string[]): Promise<{ rows: unknown[]; count: number }> {
+    const { data, error, status, count } = await client.from(table).select(idField, { count: 'exact' }).in(idField, ids);
     if (error) throw tableError(error, status);
-    return ((data ?? []) as unknown as Record<string, unknown>[]).map((row) => row[idField]);
+    const rows = (answered(data) as unknown as Record<string, unknown>[]).map((row) => row[idField]);
+    return { rows, count: count ?? rows.length };
   }
 
-  const exists = async (id: string): Promise<boolean> => (await idsInTable([id])).length > 0;
+  const exists = async (id: string): Promise<boolean> => (await idsInTable([id])).rows.length > 0;
 
   /** Those of `ids` that have an item, as they were given: content is stored under that. */
   async function existingIds(ids: string[]): Promise<string[]> {
     const found: string[] = [];
     for (const asked of inChunks([...new Set(ids.map(String))])) {
-      const rows = await idsInTable(asked);
+      const { rows, count } = await idsInTable(asked);
       // The server may write an id in another way (a uuid in lower case), and a big number is rounded here, to
       // what may be the id of another item. Then each is asked for by itself.
-      const isAsGiven = new Set(rows).size === rows.length
+      const isAsGiven = count === rows.length && new Set(rows).size === rows.length
         && rows.every((id) => asked.includes(String(id)) && (typeof id !== 'number' || Number.isSafeInteger(id)));
       if (isAsGiven) found.push(...asked.filter((id) => rows.some((row) => String(row) === id)));
       else for (const id of asked) if (await exists(id)) found.push(id);
@@ -171,30 +170,33 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
   /** The error of a write that was done in part: `message` says what, then why. */
   function inPart(message: string, cause: unknown): Error {
     const reason = cause instanceof Error ? cause.message : String(cause);
-    return withAnswer(new Error(`${message}: ${reason}`, { cause }), cause);
+    const { status, code } = (cause ?? {}) as { status?: unknown; code?: unknown };
+    return Object.assign(new Error(`${message}: ${reason}`, { cause }), status === undefined ? {} : { status }, code === undefined ? {} : { code });
   }
 
   /**
-   * Undo the uploads of a create that failed with `cause`; `isNew` when no item can have had its id. Content is
-   * deleted only when no row can go with it. Resolves with the error to throw.
+   * Undo the uploads of a create that failed with `cause`: those that are `stored`. Nothing is deleted that this
+   * create may not have written (another item's, whose row a policy hides), nor while its row may still come.
+   * Resolves with the error to throw, which names what may be left. `isNew`: no item can have had this id.
    */
-  async function takeBack(id: string, fields: string[], cause: unknown, { isNew, isInserted }: { isNew: boolean; isInserted: boolean }): Promise<unknown> {
-    const maybeLeft = () => inPart(`Item ${id} was not created, and content uploaded for it may be left (${fields.join(', ')})`, cause);
+  async function takeBack(id: string, cause: unknown, { stored, unsure, isNew }: { stored: string[]; unsure: string[]; isNew: boolean }): Promise<unknown> {
+    const maybeLeft = (fields: string[]) => inPart(`Item ${id} was not created, and content uploaded for it may be left (${fields.join(', ')})`, cause);
+    if (stored.length === 0) return unsure.length > 0 ? maybeLeft(unsure) : cause;
     try {
       const isTaken = isNew ? false : isIdTaken(cause, { table, idField });
       if (isTaken || (await exists(id))) return cause; // another create made it, or only the answer to this one was lost
-      // No answer to the insert: the row may still come, and would have no content.
-      if (isTaken === undefined || (isInserted && !isRefused(cause))) return maybeLeft();
-      await removeObjects(client, storageBucket, fields.map((field) => storagePath(id, field)));
-      return cause;
+      if (isTaken === undefined) return maybeLeft(stored);
+      await removeObjects(client, storageBucket, stored.map((field) => storagePath(id, field)));
+      return unsure.length > 0 ? maybeLeft(unsure) : cause;
     } catch {
-      return maybeLeft();
+      return maybeLeft([...stored, ...unsure]);
     }
   }
 
   async function update(id: string, data: Record<string, any>): Promise<T> {
     const { meta, content } = splitData(data);
     const bodies = contentToWrite(content, id).map(([field, value]): [string, StoredBody] => [field, bodyOf(value)]);
+    const before = bodies.length > 0 ? await metaProvider.getOne(id) : {};
     // The row first: it says whether there is such an item to give content to. In one request, since a policy
     // may let this one through and, by what it writes, not a second.
     const change = { ...meta, ...describing(bodies) };
@@ -206,9 +208,24 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
         written.push(field);
       }
     } catch (error) {
-      throw inPart(`Item ${id} was updated in part (its row${written.map((field) => `, ${field}`).join('')})`, error);
+      // The row describes content that was not stored: what it said before is put back.
+      const left = Object.keys(describing(bodies.filter(([field]) => !written.includes(field)))).filter((column) => column in before);
+      const isPutBack = left.length === 0 || await metaProvider.update(id, Object.fromEntries(left.map((column) => [column, before[column]]))).then(() => true, () => false);
+      const done = [...Object.keys(meta), ...written];
+      if (done.length === 0 && isPutBack) throw error;
+      throw inPart(`Item ${id} was updated in part (written: ${[...done, ...(isPutBack ? [] : left)].join(', ')})`, error);
     }
     return addContentRefs(row) as T;
+  }
+
+  /** Delete the rows of items whose content is deleted. One that is gone already is no failure. */
+  async function deleteRows(ids: string[]): Promise<void> {
+    const inDoubt = (error: unknown) => inPart(`Any content of ${ids.join(', ')} was deleted, and it is not confirmed that the row was`, error);
+    const notDeleted = (which: string[], error: unknown) => inPart(`Any content of ${which.join(', ')} was deleted, but not the row`, error);
+    await metaProvider.deleteMany(ids).catch((error) => { throw isRefused(error) ? notDeleted(ids, error) : inDoubt(error); });
+    // A delete that a policy does not allow is no error: it leaves the row.
+    const kept = await existingIds(ids).catch((error) => { throw inDoubt(error); });
+    if (kept.length > 0) throw notDeleted(kept, new Error('it is still there (does a policy allow the delete?)'));
   }
 
   // --- Field splitting ---
@@ -264,23 +281,28 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
       const bodies = contentToWrite(content).map(([field, value]): [string, StoredBody] => [field, bodyOf(value)]);
       const columns = describing(bodies);
-      const uploaded: string[] = [];
-      let isInserted = false;
+      const stored: string[] = [];
+      const unsure: string[] = [];
       try {
         for (const [field, body] of bodies) {
           await upload(id, field, body).catch((error) => {
-            if (!isRefused(error)) uploaded.push(field); // it may have been stored
+            if (!isRefused(error)) unsure.push(field);
             throw error;
           });
-          uploaded.push(field);
+          stored.push(field);
           const url = publicUrl(client, storageBucket, storagePath(id, field));
           if (url) columns[`${field}_url`] = url;
         }
-        isInserted = true;
+      } catch (error) {
+        throw await takeBack(id, error, { stored, unsure, isNew: given == null });
+      }
+      try {
         // Create metadata with content reference columns
         return addContentRefs(await metaProvider.create({ ...meta, ...columns })) as T;
       } catch (error) {
-        throw uploaded.length > 0 ? await takeBack(id, uploaded, error, { isNew: given == null, isInserted }) : error;
+        // Without an answer the row may still come, and would have no content.
+        const undo = isRefused(error) ? { stored, unsure } : { stored: [], unsure: stored };
+        throw await takeBack(id, error, { ...undo, isNew: given == null });
       }
     },
 
@@ -301,13 +323,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     async delete(id: string): Promise<void> {
       await metaProvider.getOne(id); // content under an id that has no item here may be another table's
       await deleteContent(id);
-      try {
-        await metaProvider.delete(id);
-      } catch (error) {
-        // "No such row" is also what a policy that keeps the row answers.
-        if (isGone(error) && !(await exists(id))) throw error;
-        throw inPart(`Item ${id} was not deleted, but any content it had was`, isGone(error) ? new Error(NOT_ALLOWED) : error);
-      }
+      await deleteRows([id]);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
@@ -317,14 +333,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       for (const some of inChunks(await existingIds(ids))) {
         const { done, failure } = await forEachId(some, deleteContent);
         failed ??= failure;
-        if (done.length === 0) continue;
-        const items = `Items ${done.join(', ')}`;
-        const notConfirmed = (error: unknown) => inPart(`${items}: any content they had was deleted, and it is not confirmed that they were`, error);
-        await metaProvider.deleteMany(done).catch((error) => {
-          throw isRefused(error) ? inPart(`${items} were not deleted, but any content they had was`, error) : notConfirmed(error);
-        });
-        const kept = await existingIds(done).catch((error) => { throw notConfirmed(error); });
-        if (kept.length > 0) throw inPart(`Items ${kept.join(', ')} were not deleted, but any content they had was`, new Error(NOT_ALLOWED));
+        if (done.length > 0) await deleteRows(done);
       }
       if (failed) throw failed.error;
     },

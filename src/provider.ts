@@ -10,7 +10,7 @@ import type { DataProvider, GetListParams, GetListResult, ProviderCapabilities }
 import { applyFilter, searchClause } from './filter-translator.js';
 import { matchedNoRow, notFound } from './not-found.js';
 import { tableCapabilities } from './capabilities.js';
-import { tableError } from './supabase-error.js';
+import { answered, tableError } from './supabase-error.js';
 
 export interface SupabaseProviderOptions {
   /** Supabase client instance. */
@@ -27,12 +27,6 @@ export interface SupabaseProviderOptions {
 
 /** An update with no column to set: PostgREST answers it with no row, also when the row is there. */
 const setsNothing = (data: object): boolean => Object.values(data).every((value) => value === undefined);
-
-/** The rows of an answer. The client gives neither rows nor an error for a 404 without a body, which is no empty table. */
-function answered<R>(data: R | null): R {
-  if (data == null) throw new Error('Supabase error: an answer with neither rows nor an error (a wrong URL?)');
-  return data;
-}
 
 export function createSupabaseProvider<T extends Record<string, any>>(
   options: SupabaseProviderOptions,
