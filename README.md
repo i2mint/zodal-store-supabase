@@ -68,11 +68,29 @@ Compound filters (`and`, `or`, `not`) are supported, nested to any depth. `and` 
 
 `getOne`, `update` and `delete` of a missing id reject with an error named `NotFound` (`isNotFound` of `@zodal/store` 0.3); `updateMany` / `deleteMany` skip missing ids. A row that row-level security hides is a missing one: PostgREST does not tell them apart. An id of the wrong form for its column (not a uuid, say) is a `Supabase error`.
 
+An error of a table or of Storage carries the `status` and the `code` of the answer (`403` and `42501` for a policy, `409` and `23505` for a row that exists): a refusal can be told from a failure, which has none or a 5xx.
+
+### A row and its content are two writes
+
+`createSupabaseBifurcatedProvider` writes to a table and to Storage, which share no transaction. When one of the two fails:
+
+| Call | What is left |
+|---|---|
+| `create` | nothing: what was uploaded is deleted again. If that fails too, the error says so. Content of a row that is there after all is kept. |
+| `update` | the row's own fields are written first, so a refused row keeps its content. If the content then fails, the error says what was written, and the call can be repeated. |
+| `updateMany` with a reference to content | nothing is written when any of the items refuses it |
+| `setContent`, `update` of an id without an item | nothing: they reject with `NotFound` before any upload |
+| `delete`, `deleteMany` | the content is deleted first. An id without an item, or a row that cannot be read, keeps what is stored under it. |
+
+One case cannot be prevented from here: when a policy lets a user delete an item's objects but not its row, the content goes, the row stays, and the error says so. Give both the same policy.
+
+`setContent(id, field, content, { ifAbsent: true })` leaves content that is there as it is; Storage decides, so two writers cannot both write. An id may hold `?`; Storage refuses one with `%`, `#` or a backslash. Up to 0.2, the content of an id with a `?` was stored under what comes before it, and of one with `%20` under a space: such content has to be moved.
+
 ### Content that cannot be read or deleted
 
 For `createSupabaseStorageBlobProvider`, only Storage's "Object not found" means that nothing is stored for a field, and `getOne` then leaves the field out. Any other failure (a missing bucket, a 5xx, a lost connection) rejects, so nothing that writes only what is absent can replace content it could not read. `getOne` reads every content field: one that cannot be read rejects the call, for the other fields too. Its `getList` answers only whether an id is held (`{ field: idField, operator: 'eq' }`); any other filter is an error. An object that a row-level security policy hides reads as one that is not there: Storage does not tell them apart.
 
-`delete` rejects when Storage refuses it, or leaves the object in place: Storage calls a delete that no policy allows a success, so what it did not report as removed is read, as `getOne` would. An object that a policy also hides from reading cannot be told from one that was never there: allow `select` on what a user may delete. `createSupabaseBifurcatedProvider` then keeps the item, so the call can be repeated; `deleteMany` deletes the others before it rejects. Behind `createBifurcatedProvider` of `@zodal/store` up to 0.2, `delete` and `update` pass over a failure of the content provider: the item goes, or is updated, and the content stays as it was. From 0.3 on they reject.
+`delete` rejects when Storage refuses it, or leaves the object in place: Storage calls a delete that no policy allows a success, so what it did not report as removed is looked for with `info` (with an older client: read), which no cache answers. An object that a policy also hides from reading cannot be told from one that was never there: allow `select` on what a user may delete. `createSupabaseBifurcatedProvider` then keeps the item, so the call can be repeated; `deleteMany` deletes the others before it rejects. Behind `createBifurcatedProvider` of `@zodal/store` up to 0.2, `delete` and `update` pass over a failure of the content provider: the item goes, or is updated, and the content stays as it was. From 0.3 on they reject.
 
 A reference to content (the `ContentRef` that items of a bifurcated provider hold) is never stored as content: `update` leaves the field as it is when the reference is the item's own, and rejects any other; `create` rejects every one.
 

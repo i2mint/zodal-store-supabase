@@ -1,42 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { createClient } from '@supabase/supabase-js';
 import { createBifurcatedProvider, createInMemoryProvider } from '@zodal/store';
 import { createSupabaseBifurcatedProvider, createSupabaseStorageBlobProvider } from '../src/index.js';
 import { isMissingObject } from '../src/storage-errors.js';
+import { NO_BUCKET, NO_OBJECT, storage, type Answer } from './fake-storage.js';
 import { createMockSupabaseClient } from './mock-supabase.js';
 
 type Doc = { id: string; name?: string; body?: unknown; thumb?: unknown };
-type Answer = { status: number; body?: unknown; text?: string };
-
-const NO_OBJECT: Answer = { status: 400, body: { statusCode: '404', error: 'not_found', message: 'Object not found' } };
-const NO_BUCKET: Answer = { status: 400, body: { statusCode: '404', error: 'Bucket not found', message: 'Bucket not found' } };
-
-/** The real Storage client over a small Storage server: `fails` says what a request gets instead of its answer. */
-function storage() {
-  const objects = new Map<string, unknown>();
-  const state = { fails: (_method: string, _path: string): Answer | Error | undefined => undefined, isKept: (_path: string) => false };
-  const fetch = (async (url: string, init: { method: string; body?: any }) => {
-    const path = new URL(url).pathname.replace('/storage/v1/object/', '');
-    const failure = state.fails(init.method, path);
-    if (failure instanceof Error) throw failure;
-    const reply = (a: Answer) => new Response(a.text ?? JSON.stringify(a.body), { status: a.status });
-    if (failure) return reply(failure);
-    if (init.method === 'POST') {
-      objects.set(path, init.body);
-      return reply({ status: 200, body: { Key: path, Id: '1' } });
-    }
-    if (init.method === 'DELETE') {
-      const { prefixes } = JSON.parse(init.body);
-      // As Storage does: what no policy allows to delete is left, and only missing from the answer.
-      const removed = prefixes.filter((p: string) => !state.isKept(p) && objects.delete(`${path}/${p}`));
-      return reply({ status: 200, body: removed.map((name: string) => ({ name })) });
-    }
-    return objects.has(path) ? new Response(objects.get(path) as string) : reply(NO_OBJECT);
-  }) as unknown as typeof globalThis.fetch;
-  const client = createClient('http://supabase.test', 'key', { global: { fetch }, auth: { persistSession: false, autoRefreshToken: false } });
-  return { client, objects, state };
-}
-
 const blobs = (client: any) => createSupabaseStorageBlobProvider<Doc>({ client, bucket: 'b', contentFields: ['body', 'thumb'] });
 const text = async (blob: unknown) => (blob as Blob).text();
 

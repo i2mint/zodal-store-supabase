@@ -83,6 +83,7 @@ export const supabaseBifurcatedDescriptor = defineProviderDescriptor({
     canUpsert: false, // this provider has no upsert
     bifurcated: true,
     contentFields: o.contentFields,
+    contentIfAbsent: 'atomic' as const,
   }),
   create: async (o) => (await import('./storage-provider.js')).createSupabaseBifurcatedProvider(o),
 });
