@@ -10,6 +10,7 @@ import type { DataProvider, GetListParams, GetListResult, ProviderCapabilities }
 import { applyFilter, searchClause } from './filter-translator.js';
 import { matchedNoRow, notFound } from './not-found.js';
 import { tableCapabilities } from './capabilities.js';
+import { answered, tableError } from './supabase-error.js';
 
 export interface SupabaseProviderOptions {
   /** Supabase client instance. */
@@ -27,12 +28,6 @@ export interface SupabaseProviderOptions {
 /** An update with no column to set: PostgREST answers it with no row, also when the row is there. */
 const setsNothing = (data: object): boolean => Object.values(data).every((value) => value === undefined);
 
-/** The rows of an answer. The client gives neither rows nor an error for a 404 without a body, which is no empty table. */
-function answered<R>(data: R | null): R {
-  if (data == null) throw new Error('Supabase error: an answer with neither rows nor an error (a wrong URL?)');
-  return data;
-}
-
 export function createSupabaseProvider<T extends Record<string, any>>(
   options: SupabaseProviderOptions,
 ): DataProvider<T> {
@@ -41,7 +36,7 @@ export function createSupabaseProvider<T extends Record<string, any>>(
   const searchColumns = options.searchColumns ?? [];
 
   async function getOne(id: string): Promise<T> {
-    const { data, error } = await client
+    const { data, error, status } = await client
       .from(table)
       .select(select)
       .eq(idField, id)
@@ -49,7 +44,7 @@ export function createSupabaseProvider<T extends Record<string, any>>(
 
     if (error) {
       if (matchedNoRow(error)) throw notFound(id);
-      throw new Error(`Supabase error: ${error.message}`);
+      throw tableError(error, status);
     }
 
     return answered(data) as unknown as T;
@@ -84,9 +79,9 @@ export function createSupabaseProvider<T extends Record<string, any>>(
         query = query.range(start, end);
       }
 
-      const { data, count, error } = await query;
+      const { data, count, error, status } = await query;
 
-      if (error) throw new Error(`Supabase error: ${error.message}`);
+      if (error) throw tableError(error, status);
 
       return {
         data: answered(data) as unknown as T[],
@@ -97,19 +92,19 @@ export function createSupabaseProvider<T extends Record<string, any>>(
     getOne,
 
     async create(data: Partial<T>): Promise<T> {
-      const { data: created, error } = await client
+      const { data: created, error, status } = await client
         .from(table)
         .insert(data)
         .select(select)
         .single();
 
-      if (error) throw new Error(`Supabase error: ${error.message}`);
+      if (error) throw tableError(error, status);
       return answered(created) as unknown as T;
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
       if (setsNothing(data)) return getOne(id);
-      const { data: updated, error } = await client
+      const { data: updated, error, status } = await client
         .from(table)
         .update(data)
         .eq(idField, id)
@@ -118,54 +113,54 @@ export function createSupabaseProvider<T extends Record<string, any>>(
 
       if (error) {
         if (matchedNoRow(error)) throw notFound(id);
-        throw new Error(`Supabase error: ${error.message}`);
+        throw tableError(error, status);
       }
 
       return answered(updated) as unknown as T;
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
-      const { data: updated, error } = setsNothing(data)
+      const { data: updated, error, status } = setsNothing(data)
         ? await client.from(table).select(select).in(idField, ids)
         : await client.from(table).update(data).in(idField, ids).select(select);
 
-      if (error) throw new Error(`Supabase error: ${error.message}`);
+      if (error) throw tableError(error, status);
       return answered(updated) as unknown as T[];
     },
 
     async delete(id: string): Promise<void> {
       // PostgREST resolves a delete that matched no row, so ask for the deleted
       // rows back and reject when there are none (the DataProvider contract).
-      const { data, error } = await client
+      const { data, error, status } = await client
         .from(table)
         .delete()
         .eq(idField, id)
         .select(idField);
 
-      if (error) throw new Error(`Supabase error: ${error.message}`);
+      if (error) throw tableError(error, status);
       if (answered(data).length === 0) throw notFound(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
       // The rows are asked for only to tell a delete from a 404 without a body.
-      const { data, error } = await client
+      const { data, error, status } = await client
         .from(table)
         .delete()
         .in(idField, ids)
         .select(idField);
 
-      if (error) throw new Error(`Supabase error: ${error.message}`);
+      if (error) throw tableError(error, status);
       answered(data);
     },
 
     async upsert(data: T): Promise<T> {
-      const { data: result, error } = await client
+      const { data: result, error, status } = await client
         .from(table)
         .upsert(data)
         .select(select)
         .single();
 
-      if (error) throw new Error(`Supabase error: ${error.message}`);
+      if (error) throw tableError(error, status);
       return answered(result) as unknown as T;
     },
 

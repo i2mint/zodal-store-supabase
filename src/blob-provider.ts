@@ -28,7 +28,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
-import { contentToWrite, forEachId, isMissingObject, objectPath, removeObjects } from './storage-errors.js';
+import { bodyOf, contentToWrite, forEachId, inUrl, isMissingObject, objectPath, removeObjects, uploadObject } from './storage-errors.js';
+import { withAnswer } from './supabase-error.js';
 
 export interface SupabaseStorageBlobOptions {
   /** Supabase client instance. */
@@ -57,41 +58,17 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
 
   const contentOf = (data: object) => Object.fromEntries(Object.entries(data).filter(([key]) => contentSet.has(key)));
 
-  async function putBlob(id: string, field: string, content: unknown): Promise<void> {
-    let body: Blob | string;
-    let contentType = 'application/octet-stream';
-
-    if (content instanceof Blob) {
-      body = content;
-      contentType = content.type || contentType;
-    } else if (typeof content === 'string') {
-      body = content;
-      contentType = 'text/plain';
-    } else if (content instanceof Uint8Array || content instanceof ArrayBuffer) {
-      body = new Blob([content as BlobPart]);
-    } else {
-      body = JSON.stringify(content);
-      contentType = 'application/json';
-    }
-
-    const { error } = await client.storage.from(bucket).upload(
-      blobPath(id, field),
-      body,
-      { contentType, upsert: true },
-    );
-
-    if (error) throw new Error(`Storage upload failed for ${field}: ${error.message}`);
-  }
+  const putBlob = (id: string, field: string, content: unknown) => uploadObject(client, bucket, blobPath(id, field), field, bodyOf(content));
 
   /** The stored content of a field; `undefined` when there is none. */
   async function getBlob(id: string, field: string): Promise<Blob | undefined> {
     const { data, error } = await client.storage
       .from(bucket)
-      .download(blobPath(id, field));
+      .download(inUrl(blobPath(id, field)));
 
     if (!error) return data;
     if (await isMissingObject(error)) return undefined;
-    throw new Error(`Storage download failed for ${field}: ${error.message}`, { cause: error });
+    throw withAnswer(new Error(`Storage download failed for ${field}: ${error.message}`, { cause: error }), error);
   }
 
   /**
@@ -134,7 +111,9 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     },
 
     async create(data: Partial<T>): Promise<T> {
-      const id = String((data as any)[idField]);
+      const given = (data as any)[idField];
+      if (given == null || given === '') throw new Error(`Content cannot be stored without an id: the data has no '${idField}'`);
+      const id = String(given);
       for (const [field, value] of contentToWrite(contentOf(data))) await putBlob(id, field, value);
       return { [idField]: id } as T;
     },
@@ -145,6 +124,8 @@ export function createSupabaseStorageBlobProvider<T extends Record<string, any>>
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
+      // Before any is written: a reference that belongs to one of the items is refused for the others.
+      for (const id of ids) contentToWrite(contentOf(data), id);
       return Promise.all(ids.map(id => this.update(id, data)));
     },
 
