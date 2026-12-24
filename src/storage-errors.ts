@@ -25,13 +25,36 @@ export const objectPath = (prefix: string, id: string, field: string): string =>
  */
 export const inUrl = (path: string): string => path.replace(/[%?#\\\t\n\r]/g, encodeURIComponent);
 
+/** `path` as a public URL has it. */
+const inPublicUrl = (path: string): string => encodeURI(path).replace(/[?#]/g, encodeURIComponent);
+
 /** The public URL of an object. The client encodes it, but for the `?` and `#`. */
 export function publicUrl(client: SupabaseClient, bucket: string, path: string): string | undefined {
   const url = client.storage.from(bucket).getPublicUrl(path).data?.publicUrl;
   if (!url || !/[?#]/.test(path)) return url || undefined;
   const written = encodeURI(path);
-  return url.includes(written) ? url.replace(written, () => written.replace(/[?#]/g, encodeURIComponent)) : url;
+  return url.includes(written) ? url.replace(written, () => inPublicUrl(path)) : url;
 }
+
+/**
+ * When `url`, on any host, is that of the object `path` of item `id` but for the form of the id, which is a uuid: that
+ * form, and the URL with `id` in its place. Not for a signed URL, which is good for its own path only.
+ */
+export function underOtherForm(path: string, id: string, url: unknown): { form: string; url: string } | undefined {
+  if (typeof url !== 'string' || uuidAsWritten(id) !== id || /[?&]token=/.test(url)) return undefined;
+  const own = `/${inPublicUrl(path)}`;
+  const [head, tail] = [own.slice(0, own.lastIndexOf(id)), own.slice(own.lastIndexOf(id) + id.length)];
+  const [address] = /^[^?#]*/.exec(url)!;
+  const start = address.lastIndexOf(head, address.length - tail.length - 32) + head.length;
+  const written = address.slice(start, address.length - tail.length);
+  const form = written.replace(/^%7b(.*)%7d$/i, '{$1}');
+  if (!address.endsWith(head + written + tail) || form === id || uuidAsWritten(form) !== id) return undefined;
+  return { form, url: address.slice(0, start) + id + tail + url.slice(address.length) };
+}
+
+/** Whether `url` has this form of an id in it. */
+export const hasForm = (url: unknown, form: string): boolean =>
+  typeof url === 'string' && (url.includes(form) || url.includes(encodeURIComponent(form)));
 
 /**
  * A uuid as PostgreSQL writes it, for any of the forms it reads (upper case, braces, a hyphen or none after each four
@@ -166,7 +189,7 @@ export async function removeObjects(client: SupabaseClient, bucket: string, path
   for (const path of paths) {
     if (removed.has(path)) continue;
     const { error: unread } = await lookFor(client, bucket, path);
-    if (!unread) throw failed(path, 'it is still there (does a policy allow the delete?)');
+    if (!unread) throw withAnswer(failed(path, 'it is still there (does a policy allow the delete?)'), { status: 403 });
     if (!(await isMissingObject(unread))) throw failed(path, `not confirmed (${unread.message})`, unread);
   }
 }

@@ -51,14 +51,14 @@ function make(rows: Doc[], contents: Record<string, string> = {}, { isUuid = fal
 const REFUSED_UPLOAD = { status: 413, body: { statusCode: '413', error: 'Payload too large', message: 'too large' } };
 
 /** A table that reads ids as PostgREST does, and a bucket. */
-function served(rows: Doc[], contents: Record<string, string> = {}, type?: 'text' | 'uuid' | 'numeric') {
-  const { client: { storage: bucket }, objects } = storage();
+function served(rows: Doc[], contents: Record<string, string> = {}, type?: 'text' | 'uuid' | 'numeric', options: object = {}) {
+  const { client: { storage: bucket }, objects, state: bucketState } = storage();
   for (const [path, text] of Object.entries(contents)) objects.set(`b/${path}`, text);
   const t = table(rows, type);
   const client = { from: (name: string) => t.client.from(name), storage: bucket } as any;
-  const provider = createSupabaseBifurcatedProvider<Doc>({ client, table: 't', storageBucket: 'b', contentFields: ['body'] });
+  const provider = createSupabaseBifurcatedProvider<Doc>({ client, table: 't', storageBucket: 'b', contentFields: ['body'], ...options });
   const held = () => Object.fromEntries([...objects].map(([path, value]) => [path.slice(2), value]));
-  return { ...t, provider, plain: createSupabaseProvider<Doc>({ client, table: 't' }), held };
+  return { ...t, provider, bucketState, plain: createSupabaseProvider<Doc>({ client, table: 't' }), held };
 }
 
 describe('an id that a list has to be written for', () => {
@@ -97,6 +97,12 @@ describe('an id that a list has to be written for', () => {
     await t.plain.deleteMany(['e,f', 'plain']);
     const written = 'in.("a\\"b","c\\\\d","e,f","plain")';
     expect(t.asked).toEqual([`PATCH ${written}`, `GET ${written}`, `DELETE ${written}`, 'DELETE in.("e,f",plain)']);
+  });
+
+  it('the empty text alone is compared with the column, which refuses it when it is of another type', async () => {
+    const t = served([], {}, 'uuid');
+    await expect(t.plain.deleteMany([''])).rejects.toMatchObject({ code: '22P02' });
+    expect(t.asked).toEqual(['DELETE eq.']);
   });
 
   it('the empty text alone is no empty list in a filter, whichever way it is asked', () => {
@@ -163,6 +169,12 @@ describe('what the row says of its content', () => {
     await expect(t.provider.setContent!('1', 'body', 'new')).rejects.toMatchObject({ name: 'Error', status: 403, message: expect.stringMatching(/^The row of item 1 can be read, but was not updated/) });
     expect(t.held()).toEqual({ '1/body': 'old' });
     await expect(t.provider.setContent!('2', 'body', 'new')).rejects.toMatchObject({ name: 'NotFound' });
+  });
+
+  it('a row that is deleted before its update is missing', async () => {
+    const t = served([row()], { '1/body': 'old' });
+    t.state.isGoneAtUpdate = true;
+    await expect(t.provider.setContent!('1', 'body', 'new')).rejects.toMatchObject({ name: 'NotFound' });
   });
 
   it('is read once when the table has no columns for it', async () => {
@@ -242,10 +254,12 @@ describe('an id in a uuid column', () => {
 
   describe('content stored under the id as it was given', () => {
     const url = (id: string) => `http://supabase.test/storage/v1/object/public/b/${id}/body`;
-    const seed = (more: object = {}) => served([{ id: lower, body_mime: 'text/plain', body_size: 3, body_url: url(upper), ...more }], { [`${upper}/body`]: 'old' }, 'uuid');
+    const seed = (more: object = {}, options: object = {}) =>
+      served([{ id: lower, body_mime: 'text/plain', body_size: 3, body_url: url(upper), ...more }], { [`${upper}/body`]: 'old' }, 'uuid', options);
 
     it.each([
       ['setContent', (p: ReturnType<typeof seed>['provider']) => p.setContent!(upper, 'body', 'newer')],
+      ['setContent with the id of the row', (p: ReturnType<typeof seed>['provider']) => p.setContent!(lower, 'body', 'newer')],
       ['update', async (p: ReturnType<typeof seed>['provider']) => (await p.update(upper, { body: 'newer' })).body],
       ['updateMany', async (p: ReturnType<typeof seed>['provider']) => (await p.updateMany([lower, upper], { body: 'newer' }))[0]!.body],
     ])('is replaced by %s, and so is its URL', async (_, change) => {
@@ -259,6 +273,68 @@ describe('an id in a uuid column', () => {
       const { provider, rows } = seed({ body_url: 'https://cdn.test/x' });
       await provider.setContent!(upper, 'body', 'newer');
       expect(rows[0]!.body_url).toBe('https://cdn.test/x');
+    });
+
+    it.each([
+      ['on another host', url(upper).replace('supabase.test', 'api.test'), url(lower).replace('supabase.test', 'api.test')],
+      ['with a query', `${url(upper)}?v=1`, `${url(lower)}?v=1`],
+      ['with braces', url(`%7B${upper}%7D`), url(lower)],
+    ])('a URL %s is moved too', async (_, before, after) => {
+      const { provider, rows, held } = seed({ body_url: before });
+      expect(await provider.setContent!(upper, 'body', 'newer')).toMatchObject({ url: after });
+      expect([rows[0]!.body_url, held()]).toEqual([after, { [`${lower}/body`]: 'newer' }]);
+    });
+
+    it('stays while a URL that cannot be moved names it, or it is not known what the row has there', async () => {
+      const signed = `${url(upper).replace('/public/', '/sign/')}?token=x`;
+      for (const t of [seed({ body_url: signed }), seed({}, { select: 'id,body_mime,body_size' })]) {
+        const [{ body_url }] = t.rows as [Doc];
+        await t.provider.update(upper, { body: 'newer' });
+        expect(t.held()).toEqual({ [`${upper}/body`]: 'old', [`${lower}/body`]: 'newer' });
+        expect(t.rows[0]!.body_url).toBe(body_url);
+      }
+    });
+
+    it('a URL that the caller gives is written, but for the one of content that has moved', async () => {
+      const { provider, rows, held } = seed();
+      const read = await provider.getOne(lower);
+      await provider.update(upper, { body: 'newer', body_url: 'https://cdn.test/new' });
+      expect([rows[0]!.body_url, held()]).toEqual(['https://cdn.test/new', { [`${lower}/body`]: 'newer' }]);
+      await provider.update(upper, { ...read, body: 'b' });
+      expect(rows[0]!.body_url).toBe(url(lower));
+      await provider.update(upper, { ...read, name: 'n' });
+      expect(rows[0]).toMatchObject({ body_url: url(lower), name: 'n' });
+    });
+
+    it('is left with its URL by an update of the rest', async () => {
+      const { provider, rows, held } = seed();
+      await provider.update(upper, { ...(await provider.getOne(lower)), name: 'n' });
+      expect([rows[0]!.body_url, held()]).toEqual([url(upper), { [`${upper}/body`]: 'old' }]);
+    });
+
+    it('goes also when the content of a second field is refused', async () => {
+      const { provider, rows, held, bucketState } = seed({ more_url: null }, { contentFields: ['body', 'more'] });
+      bucketState.fails = (method, path) => (method === 'POST' && path.endsWith('more') ? REFUSED_UPLOAD : undefined);
+      await expect(provider.update(lower, { body: 'newer', more: 'x' })).rejects.toThrow(/updated in part \(written: body/);
+      expect([rows[0]!.body_url, held()]).toEqual([url(lower), { [`${lower}/body`]: 'newer' }]);
+    });
+
+    it('a URL that names nothing is made right by ifAbsent', async () => {
+      const t = served([{ id: lower, body_url: url(upper) }], {}, 'uuid');
+      expect(await t.provider.setContent!(lower, 'body', 'new', { ifAbsent: true })).toMatchObject({ url: url(lower) });
+      expect(t.rows[0]!.body_url).toBe(url(lower));
+    });
+
+    it('in a column of text, a URL that names another id is left alone', async () => {
+      const t = served([{ id: lower, body_url: url(upper) }], { [`${upper}/body`]: 'of another' });
+      await t.provider.setContent!(lower, 'body', 'new');
+      expect([t.rows[0]!.body_url, t.held()]).toEqual([url(upper), { [`${upper}/body`]: 'of another', [`${lower}/body`]: 'new' }]);
+    });
+
+    it('is left as it is by ifAbsent, whichever form is given', async () => {
+      const { provider, held, rows } = seed();
+      expect(await provider.setContent!(lower, 'body', 'newer', { ifAbsent: true })).toMatchObject({ size: 3, url: url(upper) });
+      expect([held(), rows[0]!.body_url]).toEqual([{ [`${upper}/body`]: 'old' }, url(upper)]);
     });
 
     it('is left as it is by ifAbsent, and its URL is given', async () => {

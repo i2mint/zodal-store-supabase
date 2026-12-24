@@ -205,6 +205,7 @@ function asArray(value: unknown, condition: FilterCondition): unknown[] {
  * Match the rows whose `field` is one of `values`. The client's own `in` puts only a value with `,` or a bracket in
  * quotes, and escapes nothing: one with `"` or `\`, or with a space at its start, would name another row. Those lists
  * are written here. One text is asked for by itself: PostgREST reads a list of the empty text alone as an empty one.
+ * So the empty text is compared with the column, and one of another type (a number, a uuid) refuses it, as with `eq`.
  */
 export function whereIn(query: any, field: string, values: readonly unknown[]): any {
   const only = onlyText(values);
