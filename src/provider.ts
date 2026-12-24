@@ -7,7 +7,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { DataProvider, GetListParams, GetListResult, ProviderCapabilities } from '@zodal/store';
-import { applyFilter, searchClause } from './filter-translator.js';
+import { applyFilter, searchClause, whereIn } from './filter-translator.js';
 import { matchedNoRow, notFound } from './not-found.js';
 import { tableCapabilities } from './capabilities.js';
 import { answered, tableError } from './supabase-error.js';
@@ -121,8 +121,8 @@ export function createSupabaseProvider<T extends Record<string, any>>(
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
       const { data: updated, error, status } = setsNothing(data)
-        ? await client.from(table).select(select).in(idField, ids)
-        : await client.from(table).update(data).in(idField, ids).select(select);
+        ? await whereIn(client.from(table).select(select), idField, ids)
+        : await whereIn(client.from(table).update(data), idField, ids).select(select);
 
       if (error) throw tableError(error, status);
       return answered(updated) as unknown as T[];
@@ -143,11 +143,7 @@ export function createSupabaseProvider<T extends Record<string, any>>(
 
     async deleteMany(ids: string[]): Promise<void> {
       // The rows are asked for only to tell a delete from a 404 without a body.
-      const { data, error, status } = await client
-        .from(table)
-        .delete()
-        .in(idField, ids)
-        .select(idField);
+      const { data, error, status } = await whereIn(client.from(table).delete(), idField, ids).select(idField);
 
       if (error) throw tableError(error, status);
       answered(data);

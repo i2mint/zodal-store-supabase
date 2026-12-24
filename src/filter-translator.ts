@@ -92,8 +92,12 @@ function applyCondition<Q extends Record<string, any>>(
     case 'contains': return q.ilike(field, `%${value}%`);
     case 'startsWith': return q.ilike(field, `${value}%`);
     case 'endsWith': return q.ilike(field, `%${value}`);
-    case 'in': return q.in(field, asArray(value, condition));
-    case 'notIn': return q.not(field, 'in', listValue(asArray(value, condition)));
+    case 'in': return whereIn(q, field, asArray(value, condition));
+    case 'notIn': {
+      const values = asArray(value, condition);
+      const only = onlyText(values);
+      return only === undefined ? q.not(field, 'in', listValue(values)) : q.neq(field, only);
+    }
     case 'arrayContains': return q.contains(field, [value]);
     case 'arrayContainsAny': return q.overlaps(field, asArray(value, condition));
     case 'isNull': return q.is(field, null);
@@ -152,8 +156,13 @@ function conditionToTree(condition: FilterCondition, negate: boolean): string {
     case 'contains': op = 'ilike'; val = quote(`*${text(value, condition)}*`); break;
     case 'startsWith': op = 'ilike'; val = quote(`${text(value, condition)}*`); break;
     case 'endsWith': op = 'ilike'; val = quote(`*${text(value, condition)}`); break;
-    case 'in': op = 'in'; val = listValue(asArray(value, condition)); break;
-    case 'notIn': op = 'in'; val = listValue(asArray(value, condition)); negated = true; break;
+    case 'in': case 'notIn': {
+      const values = asArray(value, condition);
+      // A list of the empty text alone is read as an empty list.
+      [op, val] = onlyText(values) === '' ? ['eq', '""'] : ['in', listValue(values)];
+      negated = operator === 'notIn';
+      break;
+    }
     case 'arrayContains': op = 'cs'; val = pgArray([value], condition); break;
     case 'arrayContainsAny': op = 'ov'; val = pgArray(asArray(value, condition), condition); break;
     case 'isNull': op = 'is'; val = 'null'; break;
@@ -192,8 +201,27 @@ function asArray(value: unknown, condition: FilterCondition): unknown[] {
   );
 }
 
+/**
+ * Match the rows whose `field` is one of `values`. The client's own `in` puts only a value with `,` or a bracket in
+ * quotes, and escapes nothing: one with `"` or `\`, or with a space at its start, would name another row. Those lists
+ * are written here. One text is asked for by itself: PostgREST reads a list of the empty text alone as an empty one.
+ * So the empty text is compared with the column, and one of another type (a number, a uuid) refuses it, as with `eq`.
+ */
+export function whereIn(query: any, field: string, values: readonly unknown[]): any {
+  const only = onlyText(values);
+  if (only !== undefined) return query.eq(field, only);
+  const isMisread = values.some((value) => typeof value === 'string' && /["\\]|^\s/.test(value));
+  return isMisread ? query.filter(field, 'in', listValue([...new Set(values)])) : query.in(field, values);
+}
+
+/** The one text that `values` holds, once or more; `undefined` when there is another value, or none. */
+function onlyText(values: readonly unknown[]): string | undefined {
+  const [first] = values;
+  return typeof first === 'string' && values.every((value) => value === first) ? first : undefined;
+}
+
 /** A PostgREST list, `("a","b",3)`. */
-function listValue(values: unknown[]): string {
+function listValue(values: readonly unknown[]): string {
   return `(${values.map((v) => (typeof v === 'string' ? quote(v) : String(v))).join(',')})`;
 }
 

@@ -25,12 +25,49 @@ export const objectPath = (prefix: string, id: string, field: string): string =>
  */
 export const inUrl = (path: string): string => path.replace(/[%?#\\\t\n\r]/g, encodeURIComponent);
 
+/** A URL without its query. */
+const addressOf = (url: string): string => url.replace(/[?#].*$/s, '');
+
+/** `path` as a public URL has it. */
+const inPublicUrl = (path: string): string => encodeURI(path).replace(/[?#]/g, encodeURIComponent);
+
 /** The public URL of an object. The client encodes it, but for the `?` and `#`. */
 export function publicUrl(client: SupabaseClient, bucket: string, path: string): string | undefined {
   const url = client.storage.from(bucket).getPublicUrl(path).data?.publicUrl;
   if (!url || !/[?#]/.test(path)) return url || undefined;
   const written = encodeURI(path);
-  return url.includes(written) ? url.replace(written, () => written.replace(/[?#]/g, encodeURIComponent)) : url;
+  return url.includes(written) ? url.replace(written, () => inPublicUrl(path)) : url;
+}
+
+/**
+ * When `url`, on any host, is that of the object `path` of item `id` but for the form of the id, which is a uuid: that
+ * form, and the URL with `id` in its place. A URL of Storage must name the bucket too. Not for a signed URL, which is
+ * good for its own path only.
+ */
+export function underOtherForm(bucket: string, path: string, id: string, url: unknown): { form: string; url: string } | undefined {
+  if (typeof url !== 'string' || uuidAsWritten(id) !== id || /[?&](token|[\w-]*signature)=/i.test(url)) return undefined;
+  const address = addressOf(url);
+  const own = `/${inPublicUrl(address.includes('/storage/v1/') ? `${bucket}/${path}` : path)}`;
+  const [head, tail] = [own.slice(0, own.lastIndexOf(id)), own.slice(own.lastIndexOf(id) + id.length)];
+  const start = address.lastIndexOf(head, address.length - tail.length - 32) + head.length;
+  const written = address.slice(start, address.length - tail.length);
+  const form = written.replace(/^%7b(.*)%7d$/i, '{$1}');
+  if (!address.endsWith(head + written + tail) || form === id || uuidAsWritten(form) !== id) return undefined;
+  return { form, url: address.slice(0, start) + id + tail + url.slice(address.length) };
+}
+
+/** Whether `url` names an object under this form of an id. */
+export const hasForm = (url: unknown, form: string): boolean =>
+  typeof url === 'string' && [form, encodeURIComponent(form)].some((written) => addressOf(url).includes(written));
+
+/**
+ * A uuid as PostgreSQL writes it, for any of the forms it reads (upper case, braces, a hyphen or none after each four
+ * digits); `undefined` for another id.
+ */
+export function uuidAsWritten(id: string): string | undefined {
+  const digits = id.replace(/^\{(.*)\}$/, '$1');
+  if (!/^[0-9a-f]{4}(-?[0-9a-f]{4}){7}$/i.test(digits)) return undefined;
+  return digits.replace(/-/g, '').toLowerCase().replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
 }
 
 /** What is stored for a content value. */
@@ -50,7 +87,7 @@ export function bodyOf(content: unknown, mimeType?: string): StoredBody {
   }
   const isText = typeof content === 'string';
   const body = isText ? content : JSON.stringify(content);
-  return { body, size: body.length, mime: mimeType ?? (isText ? 'text/plain' : 'application/json') };
+  return { body, size: new Blob([body]).size, mime: mimeType ?? (isText ? 'text/plain' : 'application/json') };
 }
 
 /**
@@ -125,6 +162,20 @@ export async function isMissingObject(error: unknown): Promise<boolean> {
   }
 }
 
+/** Ask for an object without its content. An older client has no `info`: there the object is read. */
+function lookFor(client: SupabaseClient, bucket: string, path: string) {
+  const from = client.storage.from(bucket);
+  return typeof from.info === 'function' ? from.info(inUrl(path)) : from.download(inUrl(path), {}, { cache: 'no-store' });
+}
+
+/** Whether there is an object. Rejects when Storage does not say. */
+export async function hasObject(client: SupabaseClient, bucket: string, path: string): Promise<boolean> {
+  const { error } = await lookFor(client, bucket, path);
+  if (!error) return true;
+  if (await isMissingObject(error)) return false;
+  throw withAnswer(new Error(`Storage did not say whether there is ${path}: ${error.message}`, { cause: error }), error);
+}
+
 /**
  * Remove objects; one that is not there is no failure. A refused remove rejects: content left behind
  * without a word would go to a later item with the same id. Storage does not call a remove that no policy
@@ -136,16 +187,13 @@ export async function removeObjects(client: SupabaseClient, bucket: string, path
   const from = client.storage.from(bucket);
   const failed = (path: string, why: string, cause?: unknown) =>
     withAnswer(new Error(`Storage delete failed for ${path}: ${why}`, cause === undefined ? undefined : { cause }), cause);
-  // An older client has no `info`: there the object is read.
-  const look = (path: string) => (typeof from.info === 'function' ? from.info(inUrl(path)) : from.download(inUrl(path), {}, { cache: 'no-store' }));
-
   const { data, error } = await from.remove(paths);
   if (error) throw failed(paths.join(', '), error.message, error);
   const removed = new Set((data ?? []).map((object) => object.name));
   for (const path of paths) {
     if (removed.has(path)) continue;
-    const { error: unread } = await look(path);
-    if (!unread) throw failed(path, 'it is still there (does a policy allow the delete?)');
+    const { error: unread } = await lookFor(client, bucket, path);
+    if (!unread) throw withAnswer(failed(path, 'it is still there (does a policy allow the delete?)'), { status: 403 });
     if (!(await isMissingObject(unread))) throw failed(path, `not confirmed (${unread.message})`, unread);
   }
 }
