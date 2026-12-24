@@ -81,7 +81,7 @@ An error of a table or of Storage carries the `status` and the `code` of the ans
 | `update` | the row is written first, so one that is refused keeps its content. If the content then fails, the row's type and size of it are put back (unless another writer changed them since), the error says what was written, or that the content may be the new one when the upload had no answer, and the call can be repeated. |
 | `updateMany` with a reference to content | nothing is written when any of the items refuses it |
 | `setContent`, `update` of an id without an item | nothing: they reject with `NotFound` before any upload |
-| `setContent` | as `update`: the row's type and size of the content are written first, where the row has these columns (`select` must not leave them out). With `ifAbsent` they are written last, and only if the content was stored. |
+| `setContent` | as `update`: the row's type and size of the content are written first, where the row has these columns (`select` must not leave them out). With `ifAbsent` they are written last, and only if the content was stored. So where the row has them, a policy must let the user update it: otherwise the call rejects with the status 403, and with `ifAbsent` the content is stored all the same. |
 | `delete`, `deleteMany` | the content is deleted first. An id without an item, or a row that cannot be read, keeps what is stored under it. If the row then fails, the error says that the content is gone. |
 
 One case cannot be prevented from here: when a policy lets a user delete an item's objects but not its row, the content goes, the row stays, and the error says so. Give both the same policy.
@@ -90,7 +90,7 @@ One case cannot be prevented from here: when a policy lets a user delete an item
 
 **Ids.** Storage takes letters without accents, digits and `_ / ! - . * ' ( ) & $ @ = ; : + , ?` and the space in the name of an object, so content cannot be stored for an id with another character (`%`, `#`, `é`). Up to 0.2 the content of an id with a `?` was stored under what comes before it, and that of one with `%20` under a space: such content has to be moved.
 
-An update cannot change the id of an item, since its content is stored under it: it rejects, and writes nothing. In a `uuid` column, content is stored under the id as PostgreSQL writes it (lower case, with hyphens), whichever way it is given. Whether the column is one is asked once, and only for an id in another form.
+An update cannot change the id of an item, since its content is stored under it: it rejects, and writes nothing. In a `uuid` column, content is stored under the id as PostgreSQL writes it (lower case, with hyphens), whichever way it is given. Whether the column is one is asked once, and only for an id in another form. Up to 0.2 the content was stored under the id as it was given to `create`: it is still found, replaced and deleted by a call that gives the id in that form, and not by one in another form, so such content should be moved.
 
 ### Content that cannot be read or deleted
 

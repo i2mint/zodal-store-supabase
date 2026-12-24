@@ -4,8 +4,9 @@
  */
 import { describe, expect, it } from 'vitest';
 import { applyFilter, createSupabaseBifurcatedProvider, createSupabaseProvider } from '../src/index.js';
+import { toLogicTree } from '../src/filter-translator.js';
 import { uuidAsWritten } from '../src/storage-errors.js';
-import { createClient } from '@supabase/supabase-js';
+import { table } from './fake-postgrest.js';
 import { storage } from './fake-storage.js';
 import { createMockSupabaseClient } from './mock-supabase.js';
 
@@ -49,37 +50,63 @@ function make(rows: Doc[], contents: Record<string, string> = {}, { isUuid = fal
 
 const REFUSED_UPLOAD = { status: 413, body: { statusCode: '413', error: 'Payload too large', message: 'too large' } };
 
-describe('an id with a quote or a backslash', () => {
-  const ids = ['"x"', 'a\\,b', 'a,"b', 'back\\slash', 'x', 'a,b', 'a', '(b)', ''];
+/** A table that reads ids as PostgREST does, and a bucket. */
+function served(rows: Doc[], contents: Record<string, string> = {}, type?: 'text' | 'uuid' | 'numeric') {
+  const { client: { storage: bucket }, objects } = storage();
+  for (const [path, text] of Object.entries(contents)) objects.set(`b/${path}`, text);
+  const t = table(rows, type);
+  const client = { from: (name: string) => t.client.from(name), storage: bucket } as any;
+  const provider = createSupabaseBifurcatedProvider<Doc>({ client, table: 't', storageBucket: 'b', contentFields: ['body'] });
+  const held = () => Object.fromEntries([...objects].map(([path, value]) => [path.slice(2), value]));
+  return { ...t, provider, plain: createSupabaseProvider<Doc>({ client, table: 't' }), held };
+}
 
-  /** The real client, and the URLs that it asks for. */
-  const real = () => {
-    const urls: URL[] = [];
-    const fetch = (async (url: string) => { urls.push(new URL(url)); return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }); }) as unknown as typeof globalThis.fetch;
-    const client = createClient('http://supabase.test', 'key', { global: { fetch }, auth: { persistSession: false, autoRefreshToken: false } });
-    return { client, urls };
-  };
+describe('an id that a list has to be written for', () => {
+  const ids = ['"x"', 'a\\,b', 'a,"b', 'back\\slash', 'x', 'a,b', 'a', ' a', '\ta', 'a ', '(b)', ''];
+  const rows = () => ids.map((id) => ({ id, name: 'old' }));
 
-  it('names itself and no other row in updateMany and deleteMany', async () => {
-    for (const named of ids) {
-      const mock = createMockSupabaseClient({ t: ids.map((id) => ({ id, name: 'old' })) });
-      const provider = createSupabaseProvider<Doc>({ client: { from: mock.from } as any, table: 't' });
-      expect(await provider.updateMany([named, 'a'], { name: 'new' })).toHaveLength(named === 'a' ? 1 : 2);
-      expect((mock.rows('t') as Doc[]).filter((row) => row.name === 'new').map((row) => row.id).sort()).toEqual([...new Set([named, 'a'])].sort());
-      await provider.deleteMany([named]);
-      expect((mock.rows('t') as Doc[]).map((row) => row.id)).toEqual(ids.filter((id) => id !== named));
+  it.each(ids)('%j names itself and no other row', async (id) => {
+    for (const named of [[id], [id, 'x'], ['x', id, id]]) {
+      const t = served(rows());
+      const others = ids.filter((other) => !named.includes(other));
+      expect(await t.plain.updateMany(named, { name: 'new' })).toHaveLength(new Set(named).size);
+      expect(t.rows.filter((row) => row.name === 'old').map((row) => row.id)).toEqual(others);
+      const list = (filter: object) => applyFilter(t.client.from('t').select('*') as any, filter as any) as unknown as Promise<{ data: Doc[] }>;
+      expect((await list({ field: 'id', operator: 'in', value: named })).data).toHaveLength(new Set(named).size);
+      await t.plain.deleteMany(named);
+      expect(t.rows.map((row) => row.id)).toEqual(others);
     }
   });
 
-  it('is sent with escapes by the real client, for a write, a read and a filter', async () => {
-    const { client, urls } = real();
-    const provider = createSupabaseProvider<Doc>({ client, table: 't' });
+  it.each(ids.filter((id) => id !== '\ta'))('%j: its item is deleted with its content, and no other', async (id) => {
+    for (const drop of ['delete', 'deleteMany'] as const) {
+      const path = (one: string) => `${one}/body`.replace(/^\//, '');
+      const t = served(rows(), Object.fromEntries(ids.map((one) => [path(one), one])));
+      await (drop === 'delete' ? t.provider.delete(id) : t.provider.deleteMany([id]));
+      expect(t.rows.map((row) => row.id)).toEqual(ids.filter((other) => other !== id));
+      expect(Object.keys(t.held())).toEqual(ids.filter((other) => other !== id).map(path));
+    }
+  });
+
+  it('is written with escapes in every request, and an ordinary list as the client writes it', async () => {
+    const t = served(rows());
     const list = ['a"b', 'c\\d', 'e,f', 'plain'];
-    await provider.updateMany(list, { name: 'x' });
-    await provider.updateMany(list, {});
-    await provider.deleteMany(list);
-    await applyFilter(client.from('t').select('*') as any, { field: 'id', operator: 'in', value: list });
-    expect(urls.map((url) => url.searchParams.get('id'))).toEqual(Array(4).fill('in.("a\\"b","c\\\\d","e,f","plain")'));
+    await t.plain.updateMany(list, { name: 'x' });
+    await t.plain.updateMany(list, {});
+    await t.plain.deleteMany(list);
+    await t.plain.deleteMany(['e,f', 'plain']);
+    const written = 'in.("a\\"b","c\\\\d","e,f","plain")';
+    expect(t.asked).toEqual([`PATCH ${written}`, `GET ${written}`, `DELETE ${written}`, 'DELETE in.("e,f",plain)']);
+  });
+
+  it('the empty text alone is no empty list in a filter, whichever way it is asked', () => {
+    const [isIn, isNotIn] = (['in', 'notIn'] as const).map((operator) => ({ field: 'id', operator, value: [''] }));
+    expect([toLogicTree(isIn!), toLogicTree(isNotIn!), toLogicTree({ not: isNotIn! })]).toEqual(['id.eq.""', 'id.not.eq.""', 'id.eq.""']);
+    const calls: unknown[] = [];
+    const query = new Proxy({}, { get: (_, key) => (...args: unknown[]) => void calls.push([key, ...args]) });
+    applyFilter(query, isIn!);
+    applyFilter(query, isNotIn!);
+    expect(calls).toEqual([['eq', 'id', ''], ['neq', 'id', '']]);
   });
 });
 
@@ -122,6 +149,26 @@ describe('what the row says of its content', () => {
     await provider.setContent!('1', 'body', 'text');
     await provider.setContent!('1', 'body', 'text', { ifAbsent: true });
     expect(rows()).toEqual([{ id: '1' }]);
+  });
+
+  it('has the size in bytes', async () => {
+    const { provider, rows } = make([row()], { '1/body': 'old' });
+    expect(await provider.setContent!('1', 'body', 'é')).toMatchObject({ size: 2 });
+    expect(rows()).toEqual([row({ body_size: 2 })]);
+  });
+
+  it('a row that a policy lets nobody update is not called missing', async () => {
+    const t = served([row({ body_mime: null, body_size: null })], { '1/body': 'old' });
+    t.state.isReadOnly = true;
+    await expect(t.provider.setContent!('1', 'body', 'new')).rejects.toMatchObject({ name: 'Error', status: 403, message: expect.stringMatching(/^The row of item 1 can be read, but was not updated/) });
+    expect(t.held()).toEqual({ '1/body': 'old' });
+    await expect(t.provider.setContent!('2', 'body', 'new')).rejects.toMatchObject({ name: 'NotFound' });
+  });
+
+  it('is read once when the table has no columns for it', async () => {
+    const t = served([{ id: '1' }]);
+    await t.provider.setContent!('1', 'body', 'text');
+    expect(t.asked).toEqual(['GET eq.1']);
   });
 
   it('has a size of 0 for an empty value', async () => {
@@ -191,5 +238,53 @@ describe('an id in a uuid column', () => {
     NOT_A_UUID.error.code = answer;
     expect(await (await provider.getContent!(upper, 'body') as Blob).text()).toBe('text');
     expect(table.asked).toBe(2);
+  });
+
+  describe('content stored under the id as it was given', () => {
+    const url = (id: string) => `http://supabase.test/storage/v1/object/public/b/${id}/body`;
+    const seed = (more: object = {}) => served([{ id: lower, body_mime: 'text/plain', body_size: 3, body_url: url(upper), ...more }], { [`${upper}/body`]: 'old' }, 'uuid');
+
+    it.each([
+      ['setContent', (p: ReturnType<typeof seed>['provider']) => p.setContent!(upper, 'body', 'newer')],
+      ['update', async (p: ReturnType<typeof seed>['provider']) => (await p.update(upper, { body: 'newer' })).body],
+      ['updateMany', async (p: ReturnType<typeof seed>['provider']) => (await p.updateMany([lower, upper], { body: 'newer' }))[0]!.body],
+    ])('is replaced by %s, and so is its URL', async (_, change) => {
+      const { provider, rows, held } = seed();
+      expect(await change(provider)).toMatchObject({ itemId: lower, size: 5, url: url(lower) });
+      expect(rows).toEqual([{ id: lower, body_mime: 'text/plain', body_size: 5, body_url: url(lower) }]);
+      expect(held()).toEqual({ [`${lower}/body`]: 'newer' });
+    });
+
+    it('a URL that is not of that content stays', async () => {
+      const { provider, rows } = seed({ body_url: 'https://cdn.test/x' });
+      await provider.setContent!(upper, 'body', 'newer');
+      expect(rows[0]!.body_url).toBe('https://cdn.test/x');
+    });
+
+    it('is left as it is by ifAbsent, and its URL is given', async () => {
+      const { provider, held, rows } = seed({ body_url: null });
+      expect(await provider.setContent!(upper, 'body', 'newer', { ifAbsent: true })).toMatchObject({ itemId: lower, size: 3, url: url(upper) });
+      expect([held(), rows[0]!.body_size]).toEqual([{ [`${upper}/body`]: 'old' }, 3]);
+    });
+  });
+
+  it('an answer without a body is not taken for that of another column', async () => {
+    const t = served([{ id: lower }], { [`${lower}/body`]: 'text' }, 'uuid');
+    t.state.isLost = true;
+    await expect(t.provider.getContent!(upper, 'body')).rejects.toThrow(/neither rows nor an error/);
+    expect(await (await t.provider.getContent!(upper, 'body') as Blob).text()).toBe('text');
+  });
+
+  it('a column of numbers refuses the question too, and is not one of uuids', async () => {
+    const id = '12345678901234567890123456789012';
+    const t = served([{ id }], { [`${id}/body`]: 'text' }, 'numeric');
+    await t.provider.delete(id);
+    expect([t.rows, t.held()]).toEqual([[], {}]);
+  });
+
+  it('only what PostgreSQL reads as a uuid is one', () => {
+    const digits = lower.replace(/-/g, '');
+    expect([upper, `{${lower}}`, digits, digits.replace(/(.{4})(?=.)/g, '$1-')].map(uuidAsWritten)).toEqual(Array(4).fill(lower));
+    expect([digits.replace(/^(.)/, '$1-'), `${lower}-`, `-${lower}`, `{${lower}`, digits.slice(1), ''].map(uuidAsWritten)).toEqual(Array(6).fill(undefined));
   });
 });

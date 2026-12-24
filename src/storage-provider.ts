@@ -20,7 +20,7 @@ import type { DataProvider, GetListParams, GetListResult } from '@zodal/store';
 import type { ProviderCapabilities } from '@zodal/store';
 import { whereIn } from './filter-translator.js';
 import { createSupabaseProvider } from './provider.js';
-import { assertContent, bodyOf, contentToWrite, forEachId, inUrl, isMissingObject, objectPath, publicUrl, removeObjects, uploadObject, uuidAsWritten, type StoredBody } from './storage-errors.js';
+import { assertContent, bodyOf, contentToWrite, forEachId, hasObject, inUrl, isMissingObject, objectPath, publicUrl, removeObjects, uploadObject, uuidAsWritten, type StoredBody } from './storage-errors.js';
 import { answered, isIdTaken, isRefused, tableError, withAnswer } from './supabase-error.js';
 
 /** Content reference — matches @zodal/core ContentRef (available in >= 0.2.0). */
@@ -105,7 +105,8 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     return objectPath(storagePrefix, id, field);
   }
 
-  function toContentRef(id: string, field: string, meta?: Record<string, any>): ContentRef {
+  /** `storedAs`: the form of the id that the content is stored under, where that is not `id`. */
+  function toContentRef(id: string, field: string, meta?: Record<string, any>, storedAs = id): ContentRef {
     const ref: ContentRef = { _tag: 'ContentRef', field, itemId: id };
 
     if (meta) {
@@ -116,7 +117,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
     // Generate public URL if requested and not already set
     if (includePublicUrl && !ref.url) {
-      const url = publicUrl(client, storageBucket, storagePath(id, field));
+      const url = urlOf(storedAs, field);
       if (url) ref.url = url;
     }
 
@@ -125,6 +126,8 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
   const upload = (id: string, field: string, body: StoredBody, how?: { ifAbsent?: boolean }) =>
     uploadObject(client, storageBucket, storagePath(id, field), field, body, how);
+
+  const urlOf = (id: string, field: string) => publicUrl(client, storageBucket, storagePath(id, field));
 
   /** The row's columns that describe the content. */
   const describing = (bodies: [field: string, body: StoredBody][]): Record<string, any> =>
@@ -140,17 +143,18 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
   }
 
   /** Delete the content of an item, whichever way its id was written when it was stored. */
-  async function deleteContent(written: Iterable<string>): Promise<void> {
-    await removeObjects(client, storageBucket, [...written].flatMap((id) => contentFields.map((field) => storagePath(id, field))));
+  async function deleteContent(forms: string[], fields = contentFields): Promise<void> {
+    await removeObjects(client, storageBucket, forms.flatMap((id) => fields.map((field) => storagePath(id, field))));
   }
 
   let uuidColumn: Promise<boolean> | undefined;
 
-  /** Whether `idField` is a uuid column: only that refuses this value. Asked once. */
+  /** Whether `idField` is a uuid column: that refuses this value, and names its type. Asked once. */
   const isUuidColumn = (): Promise<boolean> => (uuidColumn ??= (async () => {
-    const { error, status } = await client.from(table).select(idField).eq(idField, 'not a uuid');
-    if (error && error.code !== '22P02') throw tableError(error, status);
-    return !!error;
+    const { data, error, status } = await client.from(table).select(idField).eq(idField, 'not a uuid');
+    if (!error) answered(data);
+    else if (error.code !== '22P02') throw tableError(error, status);
+    return !!error && /\buuid\b/.test(error.message);
   })().catch((error) => {
     uuidColumn = undefined;
     throw error;
@@ -161,6 +165,22 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     const uuid = uuidAsWritten(id);
     // In a column of text, the two are two ids.
     return uuid !== undefined && uuid !== id && (await isUuidColumn()) ? uuid : id;
+  }
+
+  /** An id as the rows have it, and the form it was given in when that is another: up to 0.2, content was stored under that. */
+  async function readId(given: string): Promise<{ id: string; otherForms: string[] }> {
+    const id = await asWritten(String(given));
+    return { id, otherForms: id === String(given) ? [] : [String(given)] };
+  }
+
+  /** The same for several: the ids, each with the other forms it was given in. */
+  async function readIds(given: string[]): Promise<Map<string, string[]>> {
+    const forms = new Map<string, string[]>();
+    for (const one of new Set(given.map(String))) {
+      const { id, otherForms } = await readId(one);
+      forms.set(id, [...(forms.get(id) ?? []), ...otherForms]);
+    }
+    return forms;
   }
 
   /** `data` without the id, which an update may repeat and not change: the content is stored under it. */
@@ -227,30 +247,50 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     }
   }
 
-  async function update(id: string, data: Record<string, any>): Promise<T> {
+  async function update(id: string, data: Record<string, any>, otherForms: string[]): Promise<T> {
     const { meta, content } = splitData(await withoutId(id, data));
     const bodies = contentToWrite(content, id).map(([field, value]): [string, StoredBody] => [field, bodyOf(value)]);
-    return addContentRefs(await write(id, meta, bodies)) as T;
+    return addContentRefs(await write(id, meta, bodies, { otherForms })) as T;
   }
 
   /** Those of `columns` that the row has, as far as it can be seen: a table need not describe its content. */
   const columnsOf = (row: Record<string, any>, columns: Record<string, any>): Record<string, any> =>
     Object.fromEntries(Object.entries(columns).filter(([column]) => column in row));
 
+  /** The URLs in a row that are those of content stored under another form of its id, as they are for `id`. */
+  const movedUrls = (id: string, fields: string[], row: Record<string, any>, otherForms: string[]): Record<string, any> =>
+    Object.fromEntries(fields.flatMap((field) => {
+      const url = row[`${field}_url`];
+      return url && otherForms.some((form) => urlOf(form, field) === url) ? [[`${field}_url`, urlOf(id, field)]] : [];
+    }));
+
+  /** Update a row that was just read. One that is not found now is not a missing item to the caller. */
+  const updateRead = (id: string, change: Record<string, any>): Promise<Record<string, any>> =>
+    metaProvider.update(id, change).catch((error) => {
+      if ((error as Error).name !== 'NotFound') throw error;
+      throw withAnswer(new Error(`The row of item ${id} can be read, but was not updated (does a policy allow the update?)`, { cause: error }), { status: 403 });
+    });
+
   /**
    * Write a row and its content, and resolve with the row. `describe`: the columns to write for the content, given
-   * the row as it was.
+   * the row as it was. Content stored under one of `otherForms` of the id is replaced too.
    */
   async function write(
     id: string, meta: Record<string, any>, bodies: [field: string, body: StoredBody][],
-    describe = (_before: Record<string, any>, columns: Record<string, any>) => columns,
+    { otherForms, describe = (_before, columns) => columns }: {
+      otherForms: string[];
+      describe?: (before: Record<string, any>, columns: Record<string, any>) => Record<string, any>;
+    },
   ): Promise<Record<string, any>> {
-    const before = bodies.length > 0 ? await metaProvider.getOne(id) : {};
+    const fields = bodies.map(([field]) => field);
+    const read = fields.length > 0 ? await metaProvider.getOne(id) : undefined;
+    const before = read ?? {};
     // The row first: it says whether there is such an item to give content to. In one request, since a policy
     // may let this one through and, by what it writes, not a second.
-    const columns = describe(before, describing(bodies));
+    const columns = { ...describe(before, describing(bodies)), ...movedUrls(id, fields, before, otherForms) };
     const change = { ...meta, ...columns };
-    const row = Object.keys(change).length > 0 ? await metaProvider.update(id, change) : await metaProvider.getOne(id);
+    const save = read ? updateRead : metaProvider.update;
+    const row = Object.keys(change).length > 0 ? await save(id, change) : read ?? await metaProvider.getOne(id);
     const written: string[] = [];
     try {
       for (const [field, body] of bodies) {
@@ -260,13 +300,17 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     } catch (error) {
       // The row describes content that was not stored: what it said before is put back, unless another writer changed it since.
       const now = await metaProvider.getOne(id).catch(() => undefined);
-      const ours = Object.keys(describing(bodies.slice(written.length))).filter((column) => column in columns).filter((column) => !now || !(column in now) || now[column] === (row as Record<string, any>)[column]);
+      const notStored = fields.slice(written.length).flatMap((field) => ['mime', 'size', 'url'].map((name) => `${field}_${name}`));
+      const ours = notStored.filter((column) => column in columns).filter((column) => !now || !(column in now) || now[column] === (row as Record<string, any>)[column]);
       const back = now ? ours.filter((column) => column in before) : []; // `select` may leave a column out
       const isPutBack = back.length === 0 || await metaProvider.update(id, Object.fromEntries(back.map((column) => [column, before[column]]))).then(() => true, () => false);
       const done = [...Object.keys(meta), ...written, ...ours.filter((column) => !isPutBack || !back.includes(column))];
       const unsure = isRefused(error) ? '' : `, and its ${bodies[written.length]![0]} may be the new one`;
       if (done.length === 0 && !unsure) throw error;
       throw inPart(`Item ${id} was ${done.length > 0 ? `updated in part (written: ${done.join(', ')})` : 'not updated'}${unsure}`, error);
+    }
+    if (fields.length > 0) {
+      await deleteContent(otherForms, fields).catch((error) => { throw inPart(`Item ${id} was updated, but its old content may be left under ${otherForms.join(', ')}`, error); });
     }
     return row;
   }
@@ -347,7 +391,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
             throw error;
           });
           stored.push(field);
-          const url = publicUrl(client, storageBucket, storagePath(id, field));
+          const url = urlOf(id, field);
           if (url) columns[`${field}_url`] = url;
         }
       } catch (error) {
@@ -363,13 +407,15 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       }
     },
 
-    async update(id: string, data: Partial<T>): Promise<T> {
-      return update(await asWritten(String(id)), data);
+    async update(given: string, data: Partial<T>): Promise<T> {
+      const { id, otherForms } = await readId(given);
+      return update(id, data, otherForms);
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
       // Ids with no item are skipped (the DataProvider contract), and get no content uploaded.
-      const existing = await existingIds(await Promise.all(ids.map((id) => asWritten(String(id)))));
+      const forms = await readIds(ids);
+      const existing = await existingIds([...forms.keys()]);
       // Before any is written: a reference that belongs to one of the items is refused for the others.
       const { content } = splitData(data);
       for (const id of existing) {
@@ -377,15 +423,15 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
         await withoutId(id, data); // so is another id
       }
       const updated = new Map<string, T>();
-      const { failure } = await forEachId(existing, async (id) => void updated.set(id, await update(id, data)));
+      const { failure } = await forEachId(existing, async (id) => void updated.set(id, await update(id, data, forms.get(id)!)));
       if (failure) throw failure.error;
       return existing.map((id) => updated.get(id)!);
     },
 
     async delete(given: string): Promise<void> {
-      const id = await asWritten(String(given));
+      const { id, otherForms } = await readId(given);
       await metaProvider.getOne(id); // content under an id that has no item here may be another table's
-      await deleteContent(new Set([id, String(given)]));
+      await deleteContent([id, ...otherForms]);
       await deleteRows([id]);
     },
 
@@ -393,13 +439,9 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       // Ids with no item are skipped (the DataProvider contract), and what is stored under them is left.
       // An item whose content could not be deleted is kept; the others go with theirs.
       let failed: { error: unknown } | undefined;
-      const written = new Map<string, Set<string>>();
-      for (const given of ids.map(String)) {
-        const id = await asWritten(given);
-        written.set(id, (written.get(id) ?? new Set([id])).add(given));
-      }
-      for (const some of inChunks(await existingIds([...written.keys()]))) {
-        const { done, failure } = await forEachId(some, (id) => deleteContent(written.get(id)!));
+      const forms = await readIds(ids);
+      for (const some of inChunks(await existingIds([...forms.keys()]))) {
+        const { done, failure } = await forEachId(some, (id) => deleteContent([id, ...forms.get(id)!]));
         failed ??= failure;
         if (done.length > 0) await deleteRows(done);
       }
@@ -429,16 +471,17 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
     async setContent(given: string, field: string, content: unknown, init: { mimeType?: string; ifAbsent?: boolean } = {}): Promise<ContentRef> {
       if (!contentSet.has(field)) throw new Error(`'${field}' is not a content field`);
       assertContent(field, content);
-      const id = await asWritten(String(given));
+      const { id, otherForms } = await readId(given);
       const body = bodyOf(content, init.mimeType);
       const columns = describing([[field, body]]);
-      if (!init.ifAbsent) return toContentRef(id, field, { ...(await write(id, {}, [[field, body]], columnsOf)), ...columns });
+      if (!init.ifAbsent) return toContentRef(id, field, { ...(await write(id, {}, [[field, body]], { otherForms, describe: columnsOf })), ...columns });
       const row = await metaProvider.getOne(id); // no content for an item that does not exist
+      for (const form of otherForms) if (await hasObject(client, storageBucket, storagePath(form, field))) return toContentRef(id, field, row, form);
       if (!(await upload(id, field, body, { ifAbsent: true }))) return toContentRef(id, field, row);
       // Only now: until Storage has decided, the row may describe what is there.
       const change = columnsOf(row, columns);
       if (Object.keys(change).length > 0) {
-        await metaProvider.update(id, change).catch((error) => { throw inPart(`The ${field} of item ${id} was stored, but the row does not have its type and size`, error); });
+        await updateRead(id, change).catch((error) => { throw inPart(`The ${field} of item ${id} was stored, but the row does not have its type and size, and a repeat will not write them`, error); });
       }
       return toContentRef(id, field, { ...row, ...columns });
     },

@@ -33,10 +33,14 @@ export function publicUrl(client: SupabaseClient, bucket: string, path: string):
   return url.includes(written) ? url.replace(written, () => written.replace(/[?#]/g, encodeURIComponent)) : url;
 }
 
-/** A uuid as PostgreSQL writes it, for any of the forms it reads (upper case, braces, no hyphens); `undefined` for another id. */
+/**
+ * A uuid as PostgreSQL writes it, for any of the forms it reads (upper case, braces, a hyphen or none after each four
+ * digits); `undefined` for another id.
+ */
 export function uuidAsWritten(id: string): string | undefined {
-  const hex = id.replace(/^\{(.*)\}$/, '$1').replace(/-/g, '').toLowerCase();
-  return /^[0-9a-f]{32}$/.test(hex) ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-') : undefined;
+  const digits = id.replace(/^\{(.*)\}$/, '$1');
+  if (!/^[0-9a-f]{4}(-?[0-9a-f]{4}){7}$/i.test(digits)) return undefined;
+  return digits.replace(/-/g, '').toLowerCase().replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
 }
 
 /** What is stored for a content value. */
@@ -56,7 +60,7 @@ export function bodyOf(content: unknown, mimeType?: string): StoredBody {
   }
   const isText = typeof content === 'string';
   const body = isText ? content : JSON.stringify(content);
-  return { body, size: body.length, mime: mimeType ?? (isText ? 'text/plain' : 'application/json') };
+  return { body, size: new Blob([body]).size, mime: mimeType ?? (isText ? 'text/plain' : 'application/json') };
 }
 
 /**
@@ -131,6 +135,20 @@ export async function isMissingObject(error: unknown): Promise<boolean> {
   }
 }
 
+/** Ask for an object without its content. An older client has no `info`: there the object is read. */
+function lookFor(client: SupabaseClient, bucket: string, path: string) {
+  const from = client.storage.from(bucket);
+  return typeof from.info === 'function' ? from.info(inUrl(path)) : from.download(inUrl(path), {}, { cache: 'no-store' });
+}
+
+/** Whether there is an object. Rejects when Storage does not say. */
+export async function hasObject(client: SupabaseClient, bucket: string, path: string): Promise<boolean> {
+  const { error } = await lookFor(client, bucket, path);
+  if (!error) return true;
+  if (await isMissingObject(error)) return false;
+  throw withAnswer(new Error(`Storage did not say whether there is ${path}: ${error.message}`, { cause: error }), error);
+}
+
 /**
  * Remove objects; one that is not there is no failure. A refused remove rejects: content left behind
  * without a word would go to a later item with the same id. Storage does not call a remove that no policy
@@ -142,15 +160,12 @@ export async function removeObjects(client: SupabaseClient, bucket: string, path
   const from = client.storage.from(bucket);
   const failed = (path: string, why: string, cause?: unknown) =>
     withAnswer(new Error(`Storage delete failed for ${path}: ${why}`, cause === undefined ? undefined : { cause }), cause);
-  // An older client has no `info`: there the object is read.
-  const look = (path: string) => (typeof from.info === 'function' ? from.info(inUrl(path)) : from.download(inUrl(path), {}, { cache: 'no-store' }));
-
   const { data, error } = await from.remove(paths);
   if (error) throw failed(paths.join(', '), error.message, error);
   const removed = new Set((data ?? []).map((object) => object.name));
   for (const path of paths) {
     if (removed.has(path)) continue;
-    const { error: unread } = await look(path);
+    const { error: unread } = await lookFor(client, bucket, path);
     if (!unread) throw failed(path, 'it is still there (does a policy allow the delete?)');
     if (!(await isMissingObject(unread))) throw failed(path, `not confirmed (${unread.message})`, unread);
   }
