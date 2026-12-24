@@ -306,6 +306,33 @@ describe('an id in a uuid column', () => {
       expect(rows[0]).toMatchObject({ body_url: url(lower), name: 'n' });
     });
 
+    it.each([
+      ['a policy hides the object', url(upper), {}],
+      ['the content was never in this bucket', `https://files.test/${upper}/body`, {}],
+      ['it is of another bucket', url(upper).replace('/b/', '/archive/'), { [`${lower}/body`]: 'x' }],
+      ['Storage does not answer', url(upper), { [`${lower}/body`]: 'x' }],
+    ])('its URL stays in an update of the rest when %s', async (why, body_url, contents) => {
+      const { provider, rows, bucketState } = served([{ id: lower, body_url }], contents, 'uuid');
+      if (why.startsWith('Storage')) bucketState.fails = () => ({ status: 503, body: { message: 'down' } });
+      await provider.update(lower, { ...(await provider.getOne(lower)), name: 'n' });
+      expect(rows).toEqual([{ id: lower, body_url, name: 'n' }]);
+    });
+
+    it.each([
+      ['in another folder', url(`docs/${upper}`)],
+      ['with a signature', `https://s3.test/b/${upper}/body?X-Amz-Signature=x`],
+    ])('a URL %s is not moved, and its object stays', async (_, body_url) => {
+      const { provider, rows, held } = seed({ body_url });
+      await provider.setContent!(lower, 'body', 'newer');
+      expect([rows[0]!.body_url, held()]).toEqual([body_url, { [`${upper}/body`]: 'old', [`${lower}/body`]: 'newer' }]);
+    });
+
+    it('goes though the query of its URL has the id too', async () => {
+      const { provider, rows, held } = seed({ body_url: `${url(upper)}?download=${upper}.txt` });
+      await provider.setContent!(lower, 'body', 'newer');
+      expect([rows[0]!.body_url, held()]).toEqual([`${url(lower)}?download=${upper}.txt`, { [`${lower}/body`]: 'newer' }]);
+    });
+
     it('is left with its URL by an update of the rest', async () => {
       const { provider, rows, held } = seed();
       await provider.update(upper, { ...(await provider.getOne(lower)), name: 'n' });
@@ -323,6 +350,9 @@ describe('an id in a uuid column', () => {
       const t = served([{ id: lower, body_url: url(upper) }], {}, 'uuid');
       expect(await t.provider.setContent!(lower, 'body', 'new', { ifAbsent: true })).toMatchObject({ url: url(lower) });
       expect(t.rows[0]!.body_url).toBe(url(lower));
+      t.rows[0]!.body_url = url(upper);
+      expect(await t.provider.setContent!(lower, 'body', 'two', { ifAbsent: true })).toMatchObject({ url: url(lower) });
+      expect([t.rows[0]!.body_url, t.held()]).toEqual([url(lower), { [`${lower}/body`]: 'new' }]);
     });
 
     it('in a column of text, a URL that names another id is left alone', async () => {

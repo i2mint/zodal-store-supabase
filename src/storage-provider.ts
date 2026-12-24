@@ -259,13 +259,22 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
 
   /** When the URL in a row says that content is stored under another form of its id: that form, and the URL for `id`. */
   async function storedElsewhere(id: string, field: string, row: Record<string, any>): Promise<{ form: string; url: string } | undefined> {
-    const found = underOtherForm(storagePath(id, field), id, row[`${field}_url`]);
+    const found = underOtherForm(storageBucket, storagePath(id, field), id, row[`${field}_url`]);
     return found && (await isUuidColumn()) ? found : undefined;
   }
 
   /** Whether `select` leaves out the URL of a content field, so that it is not known what the row has there. */
   const isUrlUnseen = (field: string, row: Record<string, any>): boolean =>
     !(`${field}_url` in row) && !/^\s*(\*|$)/.test(options.select ?? '');
+
+  /**
+   * Whether the content is under `id` and no more under `form`: an item that was read before has the old URL. When
+   * Storage does not say, it has not: the URL may be right.
+   */
+  const hasMoved = async (id: string, form: string, field: string): Promise<boolean> => {
+    const isThere = (one: string) => hasObject(client, storageBucket, storagePath(one, field));
+    return !(await isThere(form).catch(() => true)) && isThere(id).catch(() => false);
+  };
 
   /**
    * What a write of `fields` does with content under another form of the id: `urls` are the row's new URLs, for the
@@ -281,8 +290,7 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       const isWritten = fields.includes(field);
       if (!isWritten && !(`${field}_url` in meta)) continue;
       const [was, is] = [await storedElsewhere(id, field, before), await storedElsewhere(id, field, after)];
-      // An item that was read before its content moved has the old URL.
-      if (is && (isWritten || !(await hasObject(client, storageBucket, storagePath(is.form, field))))) urls[`${field}_url`] = is.url;
+      if (is && (isWritten || (await hasMoved(id, is.form, field)))) urls[`${field}_url`] = is.url;
       if (!isWritten || isUrlUnseen(field, after)) continue;
       const url = { ...after, ...urls }[`${field}_url`];
       const forms = new Set([...otherForms, ...[was, is].flatMap((found) => found?.form ?? [])]);
@@ -510,7 +518,10 @@ export function createSupabaseBifurcatedProvider<T extends Record<string, any>>(
       const elsewhere = await storedElsewhere(id, field, row);
       for (const form of new Set([...otherForms, ...(elsewhere ? [elsewhere.form] : [])])) if (await hasObject(client, storageBucket, storagePath(form, field))) return toContentRef(id, field, row, form);
       const url = elsewhere ? { [`${field}_url`]: elsewhere.url } : {}; // there is nothing where it points
-      if (!(await upload(id, field, body, { ifAbsent: true }))) return toContentRef(id, field, { ...row, ...url });
+      if (!(await upload(id, field, body, { ifAbsent: true }))) {
+        if (elsewhere) await updateRead(id, url).catch(() => undefined); // the content is there: the next call can write the URL
+        return toContentRef(id, field, { ...row, ...url });
+      }
       // Only now: until Storage has decided, the row may describe what is there.
       const change = { ...columnsOf(row, columns), ...url };
       if (Object.keys(change).length > 0) {

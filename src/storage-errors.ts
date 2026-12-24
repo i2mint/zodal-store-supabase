@@ -25,6 +25,9 @@ export const objectPath = (prefix: string, id: string, field: string): string =>
  */
 export const inUrl = (path: string): string => path.replace(/[%?#\\\t\n\r]/g, encodeURIComponent);
 
+/** A URL without its query. */
+const addressOf = (url: string): string => url.replace(/[?#].*$/s, '');
+
 /** `path` as a public URL has it. */
 const inPublicUrl = (path: string): string => encodeURI(path).replace(/[?#]/g, encodeURIComponent);
 
@@ -38,13 +41,14 @@ export function publicUrl(client: SupabaseClient, bucket: string, path: string):
 
 /**
  * When `url`, on any host, is that of the object `path` of item `id` but for the form of the id, which is a uuid: that
- * form, and the URL with `id` in its place. Not for a signed URL, which is good for its own path only.
+ * form, and the URL with `id` in its place. A URL of Storage must name the bucket too. Not for a signed URL, which is
+ * good for its own path only.
  */
-export function underOtherForm(path: string, id: string, url: unknown): { form: string; url: string } | undefined {
-  if (typeof url !== 'string' || uuidAsWritten(id) !== id || /[?&]token=/.test(url)) return undefined;
-  const own = `/${inPublicUrl(path)}`;
+export function underOtherForm(bucket: string, path: string, id: string, url: unknown): { form: string; url: string } | undefined {
+  if (typeof url !== 'string' || uuidAsWritten(id) !== id || /[?&](token|[\w-]*signature)=/i.test(url)) return undefined;
+  const address = addressOf(url);
+  const own = `/${inPublicUrl(address.includes('/storage/v1/') ? `${bucket}/${path}` : path)}`;
   const [head, tail] = [own.slice(0, own.lastIndexOf(id)), own.slice(own.lastIndexOf(id) + id.length)];
-  const [address] = /^[^?#]*/.exec(url)!;
   const start = address.lastIndexOf(head, address.length - tail.length - 32) + head.length;
   const written = address.slice(start, address.length - tail.length);
   const form = written.replace(/^%7b(.*)%7d$/i, '{$1}');
@@ -52,9 +56,9 @@ export function underOtherForm(path: string, id: string, url: unknown): { form: 
   return { form, url: address.slice(0, start) + id + tail + url.slice(address.length) };
 }
 
-/** Whether `url` has this form of an id in it. */
+/** Whether `url` names an object under this form of an id. */
 export const hasForm = (url: unknown, form: string): boolean =>
-  typeof url === 'string' && (url.includes(form) || url.includes(encodeURIComponent(form)));
+  typeof url === 'string' && [form, encodeURIComponent(form)].some((written) => addressOf(url).includes(written));
 
 /**
  * A uuid as PostgreSQL writes it, for any of the forms it reads (upper case, braces, a hyphen or none after each four
